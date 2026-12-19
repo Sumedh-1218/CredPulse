@@ -1,0 +1,30 @@
+{
+  "name": "Solstice MedTech Supplies",
+  "sector": "Healthcare Distribution",
+  "location": "Jaipur, RJ",
+  "loan_requested": 1600000,
+  "years_in_business": 5,
+  "employees": 31,
+  "monthly_series": [
+    { "month": "2025-07", "revenue": 2250000, "inflow": 2180000, "outflow": 1890000, "gst_declared": 2230000, "bounced_count": 0 },
+    { "month": "2025-08", "revenue": 2310000, "inflow": 2240000, "outflow": 1930000, "gst_declared": 2290000, "bounced_count": 0 },
+    { "month": "2025-09", "revenue": 2390000, "inflow": 2290000, "outflow": 1980000, "gst_declared": 2370000, "bounced_count": 0 },
+    { "month": "2025-10", "revenue": 2480000, "inflow": 2360000, "outflow": 2040000, "gst_declared": 2450000, "bounced_count": 0 },
+    { "month": "2025-11", "revenue": 2420000, "inflow": 2300000, "outflow": 2010000, "gst_declared": 2400000, "bounced_count": 0 },
+    { "month": "2025-12", "revenue": 2540000, "inflow": 2440000, "outflow": 2090000, "gst_declared": 2520000, "bounced_count": 0 }
+  ],
+  "metrics": {
+    "cash_balance": 1480000,
+    "dio_days": 24,
+    "dso_days": 36,
+    "dpo_days": 26,
+    "top_customer_share_pct": 29.0,
+    "top_buyer_delay_days": 11,
+    "overdue_ratio_pct": 8.2,
+    "aged_60_plus_pct": 2.4,
+    "gst_ontime_ratio": 0.96,
+    "gst_bank_variance_pct": 3.2,
+    "existing_debt_monthly": 95000,
+    "inventory_trend_days_delta": 2
+  }
+}
