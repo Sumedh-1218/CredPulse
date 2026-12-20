@@ -1,1113 +1,1500 @@
 from __future__ import annotations
 
-import logging
+import hashlib
 import math
+import statistics
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
-
-from .schemas import (
-    AnomalyItem,
-    AssessResponse,
-    AssessmentPayload,
-    CashFlowMetrics,
-    ConsentRecord,
-    ConsentScopeItem,
-    DriverItem,
-    EarlyWarning,
-    ExplainabilityBlock,
-    HealthState,
-    MonthlyHistoryPoint,
-    ProfileSummary,
-    RevenueForecastPoint,
-    ScoreComponent,
-    SimulateRequest,
-    SimulateResponse,
-    SimulationDeltas,
-    SimulationSnapshot,
-    WorkingCapitalMetrics,
-)
-
-logger = logging.getLogger("ft06.engines")
-
-# Optional accelerator detection
 try:
-    import xgboost as xgb  # type: ignore
+    from sklearn.linear_model import LogisticRegression
+    SKLEARN_AVAILABLE = True
+except Exception:
+    LogisticRegression = None
+    SKLEARN_AVAILABLE = False
 
-    HAS_XGB = True
+try:
+    import xgboost as xgb
+    XGBOOST_AVAILABLE = True
 except Exception:
     xgb = None
-    HAS_XGB = False
+    XGBOOST_AVAILABLE = False
 
 try:
-    import shap  # type: ignore
-
-    HAS_SHAP = True
+    import shap
+    SHAP_AVAILABLE = True
 except Exception:
     shap = None
-    HAS_SHAP = False
+    SHAP_AVAILABLE = False
 
 
-FEATURE_ORDER = [
-    "dso_days",
-    "overdue_ratio_pct",
-    "inflow_cv",
-    "gst_ontime_ratio",
-    "gst_bank_variance_pct",
-    "top_customer_share_pct",
-    "bounced_count_6m",
-    "cash_runway_months",
-    "net_margin_pct",
-]
-
-FEATURE_LABELS = {
-    "dso_days": "Receivable days (DSO)",
-    "overdue_ratio_pct": "Overdue invoice ratio",
-    "inflow_cv": "Cash inflow volatility",
-    "gst_ontime_ratio": "GST filing regularity",
-    "gst_bank_variance_pct": "GST vs bank variance",
-    "top_customer_share_pct": "Top-buyer concentration",
-    "bounced_count_6m": "Bounced payments (6M)",
-    "cash_runway_months": "Cash runway coverage",
-    "net_margin_pct": "Operating cash margin",
+# ---------------------------------------------------------------------------
+# FT-06 Specification Weights & Grade Bands
+# 45% inverse PD + 25% cash-flow stability + 20% WC adequacy + 10% GST/compliance
+# ---------------------------------------------------------------------------
+SCORE_WEIGHTS: Dict[str, float] = {
+    "risk_pd": 0.45,
+    "cash_flow": 0.25,
+    "working_capital": 0.20,
+    "compliance": 0.10,
 }
 
+SCORE_WEIGHTS_DISPLAY: Dict[str, int] = {
+    "inverse_pd": 45,
+    "cash_flow_stability": 25,
+    "working_capital_adequacy": 20,
+    "gst_compliance": 10,
+}
 
-class RiskModel:
-    """Deterministic MSME PD classifier with automatic XGBoost/LogReg selection."""
+GRADE_BANDS: List[Dict[str, Any]] = [
+    {
+        "grade": "A",
+        "band": "A",
+        "min": 80,
+        "max": 100,
+        "min_score": 80,
+        "max_score": 100,
+        "label": "Low Risk / Credit Ready",
+        "health_state": "Healthy",
+        "description": "Low default risk; credit ready.",
+    },
+    {
+        "grade": "B",
+        "band": "B",
+        "min": 60,
+        "max": 79,
+        "min_score": 60,
+        "max_score": 79,
+        "label": "Moderate Risk / Watch",
+        "health_state": "Watch",
+        "description": "Moderate risk; monitor closely.",
+    },
+    {
+        "grade": "C",
+        "band": "C",
+        "min": 40,
+        "max": 59,
+        "min_score": 40,
+        "max_score": 59,
+        "label": "Elevated Risk / Stressed",
+        "health_state": "Stressed",
+        "description": "Elevated risk; stressed profile.",
+    },
+    {
+        "grade": "D",
+        "band": "D",
+        "min": 0,
+        "max": 39,
+        "min_score": 0,
+        "max_score": 39,
+        "label": "High Risk / Not Ready",
+        "health_state": "High-Risk",
+        "description": "High default risk; not credit ready.",
+    },
+]
 
-    def __init__(self) -> None:
-        self.scaler = StandardScaler()
-        self.model_name = "LogisticRegression (calibrated proxy)"
-        self.explain_method = "Linear log-odds attribution (SHAP-compatible fallback)"
-        self.coef: np.ndarray = np.zeros(len(FEATURE_ORDER))
-        self.intercept: float = 0.0
-        self.clf: Any = None
-        self.means: np.ndarray = np.zeros(len(FEATURE_ORDER))
-        self.stds: np.ndarray = np.ones(len(FEATURE_ORDER))
-        self._fit_synthetic_corpus()
-
-    def _fit_synthetic_corpus(self) -> None:
-        rng = np.random.default_rng(42)
-        n = 600
-
-        dso = rng.uniform(12, 95, n)
-        overdue = np.clip((dso - 15) * 0.45 + rng.normal(0, 5, n), 0, 60)
-        cv = np.clip(rng.normal(0.11, 0.06, n), 0.02, 0.42)
-        gst_ontime = np.clip(rng.normal(0.86, 0.16, n), 0.35, 1.0)
-        gst_var = np.clip(rng.normal(6.5, 4.8, n), 0.2, 26.0)
-        conc = rng.uniform(12, 82, n)
-        bounced = rng.poisson(0.7, n).astype(float)
-        runway = np.clip(rng.normal(4.8, 2.8, n), 0.4, 14.0)
-        margin = np.clip(rng.normal(8.5, 8.0, n), -18.0, 32.0)
-
-        X = np.column_stack(
-            [dso, overdue, cv, gst_ontime, gst_var, conc, bounced, runway, margin]
-        )
-
-        # Synthetic proxy default log-odds calibrated to nuanced Indian MSME PD spread
-        logits = (
-            -1.95
-            + 0.015 * (dso - 40)
-            + 0.028 * (overdue - 12)
-            + 2.4 * (cv - 0.10)
-            - 1.8 * (gst_ontime - 0.85)
-            + 0.04 * (gst_var - 5.0)
-            + 0.014 * (conc - 40)
-            + 0.28 * bounced
-            - 0.16 * (runway - 4.0)
-            - 0.032 * (margin - 7.0)
-            + rng.normal(0, 0.35, n)
-        )
-        probs = 1.0 / (1.0 + np.exp(-logits))
-        y = (probs > rng.uniform(0.25, 0.75, n)).astype(int)
-
-        X_scaled = self.scaler.fit_transform(X)
-        self.means = self.scaler.mean_
-        self.stds = np.where(self.scaler.scale_ == 0, 1.0, self.scaler.scale_)
-
-        if HAS_XGB:
-            self.clf = xgb.XGBClassifier(
-                n_estimators=80,
-                max_depth=3,
-                learning_rate=0.08,
-                random_state=42,
-                eval_metric="logloss",
-            )
-            self.clf.fit(X_scaled, y)
-            self.model_name = "XGBoost Classifier (synthetic proxy)"
-            # Keep a surrogate logistic model for stable linear log-odds contributions
-            surr = LogisticRegression(max_iter=500, random_state=42)
-            surr.fit(X_scaled, y)
-            self.coef = surr.coef_[0]
-            self.intercept = float(surr.intercept_[0])
-            if HAS_SHAP:
-                self.explain_method = "SHAP TreeExplainer"
-        else:
-            lr = LogisticRegression(max_iter=500, random_state=42)
-            lr.fit(X_scaled, y)
-            self.clf = lr
-            self.coef = lr.coef_[0]
-            self.intercept = float(lr.intercept_[0])
-            self.model_name = "LogisticRegression (scikit-learn, synthetic proxy)"
-            self.explain_method = "Deterministic log-odds attribution (SHAP-style)"
-
-    def predict_pd_and_contributions(
-        self, feature_map: dict[str, float]
-    ) -> tuple[float, dict[str, float]]:
-        vec = np.array([[feature_map[k] for k in FEATURE_ORDER]], dtype=float)
-        vec_scaled = self.scaler.transform(vec)
-        pd_prob = float(self.clf.predict_proba(vec_scaled)[0][1])
-        pd_prob = float(np.clip(pd_prob, 0.02, 0.72))
-
-        # Positive risk contribution increases PD (negative score impact).
-        # Score impact = -contribution * scale
-        contribs: dict[str, float] = {}
-        for idx, name in enumerate(FEATURE_ORDER):
-            risk_delta = float(self.coef[idx] * vec_scaled[0][idx])
-            contribs[name] = -risk_delta  # positive => helps credit score
-        return pd_prob, contribs
+FORECAST_METHOD_NOTE = (
+    "Damped linear trend with fixed quarterly seasonality and 90% confidence bands "
+    "(deterministic sandbox proxy; not Prophet/ARIMA)."
+)
+PD_MODEL_NOTE = (
+    "LogisticRegression / XGBoost proxy trained on deterministic synthetic labels "
+    "(not calibrated on vintage NPA data)."
+)
+SYNTHETIC_DATA_DISCLAIMER = (
+    "Synthetic test data used; production requires calibrated vintage NPA data and "
+    "live GST/Account Aggregator APIs. This is a sandbox assessment, not a real lending decision."
+)
 
 
-RISK_MODEL = RiskModel()
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
 
 
-def score_to_grade(score: int) -> str:
-    if score >= 85:
-        return "A"
+def _get(obj: Any, *keys: str, default: Any = None) -> Any:
+    """Safely read the first matching key from a dict or attribute from an object."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        for k in keys:
+            if k in obj and obj[k] is not None:
+                return obj[k]
+    else:
+        for k in keys:
+            if hasattr(obj, k):
+                v = getattr(obj, k)
+                if v is not None:
+                    return v
+    return default
+
+
+def score_to_grade(score: float) -> str:
+    """Strict A / B / C / D grade mapping aligned to FT-06 brief."""
     if score >= 80:
-        return "A-"
-    if score >= 70:
-        return "B+"
+        return "A"
     if score >= 60:
         return "B"
-    if score >= 50:
-        return "C+"
     if score >= 40:
         return "C"
     return "D"
 
 
-def score_to_health(score: int) -> HealthState:
-    if score >= 78:
+def grade_to_health_state(grade: str) -> str:
+    g = (grade or "").strip().upper()[:1]
+    if g == "A":
         return "Healthy"
-    if score >= 52:
+    if g == "B":
+        return "Watch"
+    if g == "C":
         return "Stressed"
     return "High-Risk"
 
 
-def volatility_label(cv: float) -> str:
-    if cv < 0.085:
-        return "Low"
-    if cv < 0.165:
-        return "Moderate"
-    return "High"
+# ---------------------------------------------------------------------------
+# EMI & DSCR Helpers
+# ---------------------------------------------------------------------------
+def _resolve_rate_and_tenure(
+    interest_rate_pct: float = 0.0,
+    tenure_months: float = 0.0,
+) -> Tuple[float, float]:
+    if interest_rate_pct == 0.0:
+        annual_rate = 0.14
+    elif -10.0 <= interest_rate_pct <= 10.0:
+        annual_rate = max(0.05, 0.14 + interest_rate_pct / 100.0)
+    else:
+        annual_rate = max(0.05, interest_rate_pct / 100.0)
+
+    tenure = tenure_months if tenure_months > 0 else 36.0
+    return annual_rate, tenure
 
 
-def _round_nice(val: float, step: int = 10000) -> int:
-    return int(round(val / step) * step)
+def _compute_emi(
+    loan_requested: float,
+    annual_rate: float,
+    tenure_months: float,
+) -> float:
+    principal = max(10_000.0, float(loan_requested or 1_000_000.0))
+    n = max(1.0, float(tenure_months or 36.0))
+    r = max(0.0, float(annual_rate)) / 12.0
+    if r <= 1e-8:
+        return round(principal / n, 2)
+    factor = (1.0 + r) ** n
+    emi = principal * r * factor / max(1e-8, factor - 1.0)
+    return round(emi, 2)
 
 
-def _emi(principal: float, annual_rate_pct: float, tenure_months: int) -> int:
-    if principal <= 0 or tenure_months <= 0:
-        return 0
-    r = (annual_rate_pct / 100.0) / 12.0
-    if r == 0:
-        return int(round(principal / tenure_months))
-    emi = principal * r * ((1 + r) ** tenure_months) / (((1 + r) ** tenure_months) - 1)
-    return int(round(emi))
+def _compute_dscr(net_monthly_cashflow: float, emi: float) -> float:
+    if emi is None or emi <= 0:
+        return 0.0
+    dscr = float(net_monthly_cashflow) / float(emi)
+    return round(max(0.0, dscr), 2)
 
 
-def _next_month_str(ym: str, offset: int) -> str:
-    year, month = int(ym[:4]), int(ym[5:7])
-    total = (year * 12 + (month - 1)) + offset
-    return f"{total // 12:04d}-{(total % 12) + 1:02d}"
-
-
+# ---------------------------------------------------------------------------
+# Consent Artifact Builder
+# ---------------------------------------------------------------------------
 def build_consent_record(
-    consent_id: str,
-    msme_id: str | None = None,
+    msme_id: str = "MSME-1042",
     purpose: str = "Credit Assessment",
+    scopes: Optional[List[str]] = None,
     expiry_hours: int = 24,
-    scopes: list[str] | None = None,
-) -> ConsentRecord:
-    selected = scopes or ["bank_transactions", "gst_statutory", "invoices", "sales"]
+) -> Dict[str, Any]:
+    if not scopes:
+        scopes = ["Bank Transactions", "GST/Statutory", "Invoices", "Sales"]
+
+    digest = hashlib.sha256(f"{msme_id}:{purpose}".encode("utf-8")).hexdigest()[:4].upper()
+    consent_id = f"CONSENT-AA-{digest}"
     now = datetime.now(timezone.utc)
-    expires = now + timedelta(hours=expiry_hours)
-    catalog = [
-        ("bank_transactions", "Bank Transactions", "Account Aggregator (Simulated)"),
-        ("gst_statutory", "GST & Statutory Filings", "GSTN API (Simulated)"),
-        ("invoices", "Invoice Ledger", "ERP / Tally Export (Simulated)"),
-        ("sales", "Sales Register", "POS / Billing Ledger (Simulated)"),
-    ]
-    scope_items = [
-        ConsentScopeItem(
-            category=cat,
-            label=label,
-            status="GRANTED" if cat in selected else "PENDING",
-            purpose=purpose,
-            expiry=f"{expiry_hours}h",
-            source=src,
-        )
-        for cat, label, src in catalog
-    ]
-    short_code = consent_id.replace("CONSENT-AA-", "")
-    return ConsentRecord(
-        consent_id=consent_id,
-        display_id=f"AA-SIM-{short_code}",
-        msme_id=msme_id,
-        purpose=purpose,
-        expiry=f"{expiry_hours}h",
-        expires_at=expires.isoformat(),
-        created_at=now.isoformat(),
-        status="ACTIVE",
-        simulated=True,
-        scopes=scope_items,
-    )
+    expires_at = now + timedelta(hours=expiry_hours)
+
+    return {
+        "consent_id": consent_id,
+        "msme_id": msme_id,
+        "purpose": purpose,
+        "issued_at": now.isoformat(),
+        "expires_at": expires_at.isoformat(),
+        "expiry": f"{expiry_hours}h",
+        "validity_hours": expiry_hours,
+        "status": "ACTIVE",
+        "simulated": True,
+        "badge": "Simulated Consent Artifact (Sandbox)",
+        "scopes": [
+            {"name": s, "status": "GRANTED", "simulated": True}
+            for s in scopes
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Proxy Risk Model
+# ---------------------------------------------------------------------------
+FEATURE_NAMES = [
+    "payment_delay_days",
+    "invoice_aging_over_60_pct",
+    "inflow_volatility_cv",
+    "gst_irregularity_rate",
+    "bounced_payments",
+    "negative_ocf_streak",
+    "top_customer_concentration",
+    "cash_runway_months",
+    "ccc_days",
+]
+
+FEATURE_LABELS = {
+    "payment_delay_days": "Payment delay days",
+    "invoice_aging_over_60_pct": "Receivables aged >60 days",
+    "inflow_volatility_cv": "Cash inflow volatility",
+    "gst_irregularity_rate": "GST filing irregularity",
+    "bounced_payments": "Bounced payments",
+    "negative_ocf_streak": "Negative operating cash-flow streak",
+    "top_customer_concentration": "Top-customer concentration",
+    "cash_runway_months": "Cash runway",
+    "ccc_days": "Cash conversion cycle",
+}
+
+FEATURE_SOURCES = {
+    "payment_delay_days": "Invoice ledger & bank credits",
+    "invoice_aging_over_60_pct": "Invoice ledger aging",
+    "inflow_volatility_cv": "Bank transactions",
+    "gst_irregularity_rate": "GST / statutory filing status",
+    "bounced_payments": "Bank transactions",
+    "negative_ocf_streak": "Bank inflow vs outflow",
+    "top_customer_concentration": "Invoice & sales ledger",
+    "cash_runway_months": "Opening cash + net monthly burn",
+    "ccc_days": "Inventory + receivable - payable days",
+}
+
+FEATURE_DIRECTIONS = {
+    "payment_delay_days": "Higher increases risk",
+    "invoice_aging_over_60_pct": "Higher increases risk",
+    "inflow_volatility_cv": "Higher increases risk",
+    "gst_irregularity_rate": "Higher increases risk",
+    "bounced_payments": "Higher increases risk",
+    "negative_ocf_streak": "Higher increases risk",
+    "top_customer_concentration": "Higher increases risk",
+    "cash_runway_months": "Higher lowers risk",
+    "ccc_days": "Higher increases risk",
+}
+
+
+class RiskModel:
+    """Deterministic synthetic PD model with linear/SHAP attribution."""
+
+    def __init__(self) -> None:
+        self.feature_names = list(FEATURE_NAMES)
+        self.model = None
+        self.backend = "deterministic-fallback"
+        self.means: List[float] = [0.0] * len(self.feature_names)
+        self.stds: List[float] = [1.0] * len(self.feature_names)
+        self.coefs: List[float] = [
+            0.022,
+            0.030,
+            0.850,
+            2.100,
+            0.280,
+            0.350,
+            1.150,
+            -0.260,
+            0.014,
+        ]
+        self._train_proxy()
+
+    def _train_proxy(self) -> None:
+        xs: List[List[float]] = []
+        ys: List[int] = []
+        for i in range(160):
+            delay = (i % 8) * 5.0
+            aging = (i % 5) * 6.0
+            vol = 0.10 + ((i * 7) % 35) / 100.0
+            gst_irr = ((i * 3) % 5) * 0.10
+            bounced = float((i * 2) % 4)
+            neg_streak = float((i % 4))
+            conc = 0.30 + ((i * 5) % 45) / 100.0
+            runway = 1.0 + ((i * 3) % 8)
+            ccc = 25.0 + (i % 10) * 6.0
+
+            row = [
+                delay, aging, vol, gst_irr, bounced,
+                neg_streak, conc, runway, ccc,
+            ]
+            risk_logit = (
+                0.020 * delay
+                + 0.028 * aging
+                + 0.80 * vol
+                + 1.80 * gst_irr
+                + 0.25 * bounced
+                + 0.30 * neg_streak
+                + 1.00 * conc
+                - 0.22 * runway
+                + 0.012 * ccc
+                - 3.0
+            )
+            prob = 1.0 / (1.0 + math.exp(-risk_logit))
+            label = 1 if prob >= 0.35 else 0
+            xs.append(row)
+            ys.append(label)
+
+        n = len(xs)
+        m = len(self.feature_names)
+        self.means = [sum(xs[j][f] for j in range(n)) / n for f in range(m)]
+        self.stds = []
+        for f in range(m):
+            var = sum((xs[j][f] - self.means[f]) ** 2 for j in range(n)) / n
+            self.stds.append(math.sqrt(var) if var > 1e-8 else 1.0)
+
+        if XGBOOST_AVAILABLE and xgb is not None:
+            try:
+                clf = xgb.XGBClassifier(
+                    n_estimators=40,
+                    max_depth=3,
+                    learning_rate=0.1,
+                    eval_metric="logloss",
+                    random_state=42,
+                )
+                clf.fit(xs, ys)
+                self.model = clf
+                self.backend = "XGBClassifier (synthetic proxy)"
+                return
+            except Exception:
+                pass
+
+        if SKLEARN_AVAILABLE and LogisticRegression is not None:
+            try:
+                clf = LogisticRegression(random_state=42, max_iter=300)
+                clf.fit(xs, ys)
+                self.model = clf
+                self.backend = "LogisticRegression (scikit-learn, synthetic proxy)"
+                if hasattr(clf, "coef_") and len(clf.coef_[0]) == len(self.feature_names):
+                    self.coefs = [float(c) for c in clf.coef_[0]]
+                return
+            except Exception:
+                pass
+
+        self.backend = "DeterministicLogisticFallback (synthetic proxy)"
+
+    @property
+    def model_name(self) -> str:
+        return self.backend
+
+    def predict_pd_and_contributions(
+        self, feature_dict: Dict[str, float]
+    ) -> Tuple[float, Dict[str, float]]:
+        x = [float(feature_dict.get(f, 0.0)) for f in self.feature_names]
+        z = [((x[i] - self.means[i]) / self.stds[i]) for i in range(len(x))]
+
+        contributions: Dict[str, float] = {}
+        for i, fname in enumerate(self.feature_names):
+            contributions[fname] = self.coefs[i] * z[i]
+
+        logit = -1.6 + sum(contributions.values())
+        pd_val = 1.0 / (1.0 + math.exp(-_clamp(logit, -10.0, 10.0)))
+        pd_val = _clamp(pd_val, 0.02, 0.72)
+        return round(pd_val, 4), {k: round(v, 4) for k, v in contributions.items()}
+
+
+_RISK_MODEL: Optional[RiskModel] = None
+
+
+def get_risk_model() -> RiskModel:
+    global _RISK_MODEL
+    if _RISK_MODEL is None:
+        _RISK_MODEL = RiskModel()
+    return _RISK_MODEL
+
+
+def predict_pd_and_contributions(
+    feature_dict: Dict[str, float]
+) -> Tuple[float, Dict[str, float]]:
+    return get_risk_model().predict_pd_and_contributions(feature_dict)
+
+
+# ---------------------------------------------------------------------------
+# Forecast Engine
+# ---------------------------------------------------------------------------
+def _next_month_label(last_month: str, offset: int) -> str:
+    try:
+        year, month = last_month.split("-")[:2]
+        y = int(year)
+        m = int(month)
+    except Exception:
+        y, m = 2026, 1
+    total = (y * 12 + (m - 1)) + offset
+    ny, nm = divmod(total, 12)
+    return f"{ny:04d}-{nm + 1:02d}"
 
 
 def _compute_forecast(
-    series: list[dict[str, Any]],
-    cv: float,
-    anchor_first: dict[str, Any] | None = None,
-    horizon: int = 6,
-) -> list[RevenueForecastPoint]:
-    revs = np.array([float(p["revenue"]) for p in series], dtype=float)
-    n = len(revs)
-    x = np.arange(n, dtype=float)
-    if n >= 2:
-        slope, intercept = np.polyfit(x, revs, 1)
+    monthly_revenue: List[float],
+    months: int = 6,
+    last_month: str = "2025-12",
+) -> List[Dict[str, Any]]:
+    clean = [max(0.0, float(v)) for v in monthly_revenue if v is not None]
+    if not clean:
+        clean = [1_000_000.0]
+
+    n = len(clean)
+    if n >= 3:
+        xs = list(range(n))
+        mean_x = sum(xs) / n
+        mean_y = sum(clean) / n
+        denom = sum((xi - mean_x) ** 2 for xi in xs) or 1.0
+        slope = sum((xs[i] - mean_x) * (clean[i] - mean_y) for i in range(n)) / denom
+        intercept = mean_y - slope * mean_x
     else:
-        slope, intercept = 0.0, float(revs[-1])
+        slope = 0.0
+        intercept = clean[-1]
 
-    # Damp trend so 6-month projections stay realistic for MSME underwriting
-    slope = float(np.clip(slope, -0.06 * np.mean(revs), 0.07 * np.mean(revs)))
-    last_month = str(series[-1]["month"])
-    last_val = float(revs[-1])
-    mean_val = float(np.mean(revs))
-    base_sigma = max(cv * 0.65, 0.055)
+    if n >= 2:
+        residuals = [
+            clean[i] - (intercept + slope * i) for i in range(n)
+        ]
+        rmse = math.sqrt(sum(r * r for r in residuals) / max(1, n - 1))
+    else:
+        rmse = clean[-1] * 0.08
 
-    # Mild quarterly seasonality profile
-    seasonal = [1.005, 1.022, 0.992, 1.015, 0.988, 1.032]
+    seasonal_pattern = [1.00, 0.97, 1.03, 1.02, 0.99, 1.01]
+    results: List[Dict[str, Any]] = []
 
-    points: list[RevenueForecastPoint] = []
-    for i in range(1, horizon + 1):
-        month = _next_month_str(last_month, i)
-        if i == 1 and anchor_first is not None:
-            points.append(
-                RevenueForecastPoint(
-                    month=str(anchor_first["month"]),
-                    predicted_revenue=int(anchor_first["predicted_revenue"]),
-                    lower=int(anchor_first["lower"]),
-                    upper=int(anchor_first["upper"]),
-                )
-            )
-            continue
+    for step in range(1, months + 1):
+        damped_sum = sum(0.85 ** k for k in range(1, step + 1))
+        base_pred = intercept + slope * (n - 1) + slope * damped_sum
+        seasonal = seasonal_pattern[(step - 1) % len(seasonal_pattern)]
+        pred = max(0.0, base_pred * seasonal)
 
-        damping = 0.85 ** (i - 1)
-        projected = (0.55 * last_val + 0.45 * (intercept + slope * (n - 1 + i)))
-        projected += slope * i * 0.35 * damping
-        projected *= seasonal[(i - 1) % len(seasonal)]
-        projected = max(projected, mean_val * 0.45)
+        ci_width = 1.645 * rmse * math.sqrt(step) * 0.65
+        lower = max(0.0, pred - ci_width)
+        upper = pred + ci_width
 
-        band_pct = min(base_sigma * math.sqrt(i) * 1.15, 0.28)
-        pred_i = _round_nice(projected, 10000)
-        low_i = _round_nice(projected * (1.0 - band_pct), 10000)
-        high_i = _round_nice(projected * (1.0 + band_pct), 10000)
-        points.append(
-            RevenueForecastPoint(
-                month=month,
-                predicted_revenue=pred_i,
-                lower=max(0, low_i),
-                upper=high_i,
-            )
+        results.append(
+            {
+                "month": _next_month_label(last_month, step),
+                "predicted_revenue": round(pred, 2),
+                "lower": round(lower, 2),
+                "upper": round(upper, 2),
+            }
         )
-    return points
+    return results
 
 
+# ---------------------------------------------------------------------------
+# Profile Normalization
+# ---------------------------------------------------------------------------
+def _normalize_profile(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict) and "profile" in raw and isinstance(raw["profile"], dict):
+        merged = dict(raw["profile"])
+        for k, v in raw.items():
+            if k != "profile":
+                merged.setdefault(k, v)
+        raw = merged
+
+    msme_id = str(_get(raw, "msme_id", "id", default="MSME-1042"))
+    name = str(_get(raw, "name", "business_name", default="Apex Textiles"))
+    sector = str(_get(raw, "sector", "industry", default="Manufacturing"))
+    loan_requested = float(_get(raw, "loan_requested", "loan_amount", default=1_500_000))
+    health_state = str(_get(raw, "health_state", "health", default=""))
+
+    monthly_raw = _get(
+        raw,
+        "monthly_series",
+        "monthly_data",
+        "monthly",
+        "months",
+        "transactions",
+        "history",
+        default=None,
+    )
+    if monthly_raw is None and isinstance(raw, dict):
+        rev_series = _get(raw, "revenue_series", "sales_series", default=None)
+        if isinstance(rev_series, list) and rev_series:
+            monthly_raw = [
+                {"revenue": float(v), "inflow": float(v) * 0.95, "outflow": float(v) * 0.82}
+                for v in rev_series
+            ]
+
+    monthly: List[Dict[str, Any]] = []
+    if isinstance(monthly_raw, list) and monthly_raw:
+        for idx, row in enumerate(monthly_raw):
+            rev = float(_get(row, "revenue", "sales", "turnover", default=0.0))
+            inflow = float(_get(row, "inflow", "cash_inflow", "bank_credits", default=rev * 0.96))
+            outflow = float(_get(row, "outflow", "cash_outflow", "bank_debits", default=rev * 0.83))
+            gst_raw = _get(row, "gst_filed", "gst_status", "gst_on_time", default=True)
+            if isinstance(gst_raw, str):
+                gst_filed = gst_raw.upper() in ("FILED", "ON_TIME", "TRUE", "YES", "REGULAR")
+            else:
+                gst_filed = bool(gst_raw)
+            bounced = int(_get(row, "bounced_payments", "bounced", "bounces", default=0))
+            delay = float(_get(row, "payment_delay_days", "delay_days", "dso", default=0.0))
+            monthly.append(
+                {
+                    "month": str(_get(row, "month", "period", default=f"2025-{idx + 1:02d}")),
+                    "revenue": rev,
+                    "inflow": inflow,
+                    "outflow": outflow,
+                    "gst_filed": gst_filed,
+                    "bounced_payments": bounced,
+                    "payment_delay_days": delay,
+                }
+            )
+
+    if not monthly:
+        base_rev = float(_get(raw, "monthly_revenue", "avg_monthly_revenue", default=2_000_000.0))
+        delay = float(_get(raw, "payment_delay_days", default=18.0))
+        monthly = [
+            {
+                "month": f"2025-{m:02d}",
+                "revenue": base_rev * (0.97 + 0.01 * m),
+                "inflow": base_rev * 0.94,
+                "outflow": base_rev * 0.84,
+                "gst_filed": (m % 4 != 0),
+                "bounced_payments": 1 if m == 5 and health_state.lower() != "healthy" else 0,
+                "payment_delay_days": delay,
+            }
+            for m in range(7, 13)
+        ]
+
+    inventory_days = float(_get(raw, "inventory_days", "dio", default=34.0))
+    receivable_days = float(
+        _get(
+            raw,
+            "receivable_days",
+            "dso",
+            default=statistics.mean([m["payment_delay_days"] for m in monthly]) + 24.0,
+        )
+    )
+    payable_days = float(_get(raw, "payable_days", "dpo", default=32.0))
+    aging_over_60 = float(_get(raw, "invoice_aging_over_60_pct", "aging_over_60_pct", default=14.0))
+    top_customer_share = float(
+        _get(raw, "top_customer_share", "top_customer_concentration", default=0.55)
+    )
+    if top_customer_share > 1.0:
+        top_customer_share /= 100.0
+    cash_balance = float(
+        _get(
+            raw,
+            "cash_balance",
+            "opening_cash",
+            default=max(1.0, sum(m["inflow"] - m["outflow"] for m in monthly[-3:])) * 1.8,
+        )
+    )
+    if cash_balance <= 0:
+        cash_balance = max(50_000.0, monthly[-1]["inflow"] * 0.5)
+
+    return {
+        "msme_id": msme_id,
+        "name": name,
+        "sector": sector,
+        "loan_requested": loan_requested,
+        "health_state": health_state,
+        "monthly": monthly,
+        "inventory_days": inventory_days,
+        "receivable_days": receivable_days,
+        "payable_days": payable_days,
+        "aging_over_60_pct": aging_over_60,
+        "top_customer_share": _clamp(top_customer_share, 0.05, 0.99),
+        "cash_balance": cash_balance,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Early Warnings & Anomalies
+# ---------------------------------------------------------------------------
 def _build_warnings_and_anomalies(
-    profile: dict[str, Any],
-    metrics: dict[str, Any],
-    series: list[dict[str, Any]],
-    cash_runway: float,
-    mom_drop_pct: float,
-    neg_cf_months: int,
-    bounced_6m: int,
-    has_anchor: bool = False,
-) -> tuple[list[EarlyWarning], list[AnomalyItem]]:
-    warnings: list[EarlyWarning] = []
-    anomalies: list[AnomalyItem] = []
+    norm: Dict[str, Any],
+    net_cashflows: List[float],
+    runway_months: float,
+    top_customer_share: float,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    warnings: List[Dict[str, Any]] = []
+    anomalies: List[Dict[str, Any]] = []
+    monthly = norm["monthly"]
 
-    top_delay = int(round(metrics["top_buyer_delay_days"]))
-    top_conc = float(metrics["top_customer_share_pct"])
-    aged_60 = float(metrics["aged_60_plus_pct"])
-    gst_ontime = float(metrics["gst_ontime_ratio"])
-    gst_var = float(metrics["gst_bank_variance_pct"])
-    inv_delta = int(round(metrics.get("inventory_trend_days_delta", 0)))
-
-    if top_delay >= 18:
-        sev = "HIGH" if top_delay >= 22 else "MEDIUM"
-        msg = (
-            "Top buyer delayed payment by 22 days."
-            if has_anchor and top_delay == 22
-            else f"Top buyer delayed payment by {top_delay} days."
-        )
+    aging_pct = norm["aging_over_60_pct"]
+    if aging_pct > 20:
         warnings.append(
-            EarlyWarning(
-                severity=sev,
-                code="DELAYED_RECEIVABLES",
-                message=msg,
-                metric_value=f"{top_delay} days",
-            )
+            {
+                "severity": "HIGH",
+                "code": "AGING_OVER_60D",
+                "message": f"{aging_pct:.1f}% of receivables are aged over 60 days.",
+            }
         )
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-REC-01",
-                category="Delayed Receivables",
-                severity=sev,
-                finding=f"Largest counterparty settlement lagged contracted terms by {top_delay} days.",
-                evidence=f"DSO {int(round(metrics['dso_days']))}d | Overdue ratio {metrics['overdue_ratio_pct']:.1f}%",
-                status="Open Review",
-                recommended_action="Verify anchor buyer acceptance & cap invoice financing concentration.",
-            )
-        )
-
-    if aged_60 >= 10:
-        sev = "HIGH" if aged_60 >= 18 else "MEDIUM"
+    elif aging_pct > 10:
         warnings.append(
-            EarlyWarning(
-                severity=sev,
-                code="AGING_OVER_60D",
-                message=f"{aged_60:.1f}% of receivables aged beyond 60 days.",
-                metric_value=f"{aged_60:.1f}%",
-            )
+            {
+                "severity": "MEDIUM",
+                "code": "AGING_WATCH",
+                "message": f"{aging_pct:.1f}% of receivables are aged over 60 days.",
+            }
         )
 
-    if top_conc >= 45:
-        sev = "HIGH" if top_conc >= 58 else "MEDIUM"
+    if len(monthly) >= 2:
+        prev_in = monthly[-2]["inflow"] or 1.0
+        curr_in = monthly[-1]["inflow"]
+        mom_drop = (prev_in - curr_in) / prev_in * 100.0
+        if mom_drop > 20.0:
+            warnings.append(
+                {
+                    "severity": "HIGH",
+                    "code": "MOM_CREDIT_DROP",
+                    "message": f"Monthly bank credits dropped {mom_drop:.1f}% month-over-month.",
+                }
+            )
+
+    total_bounced = sum(m["bounced_payments"] for m in monthly)
+    if total_bounced > 0:
+        sev = "HIGH" if total_bounced >= 2 else "MEDIUM"
         warnings.append(
-            EarlyWarning(
-                severity=sev,
-                code="CUSTOMER_CONCENTRATION",
-                message=f"Single counterparty accounts for {top_conc:.0f}% of billed revenue.",
-                metric_value=f"{top_conc:.0f}%",
-            )
-        )
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-CONC-02",
-                category="Revenue Concentration",
-                severity=sev,
-                finding=f"Invoice ledger shows {top_conc:.0f}% dependency on top customer.",
-                evidence=f"Threshold: 45% | Current: {top_conc:.0f}%",
-                status="Monitor",
-                recommended_action="Mandate buyer diversification covenant or collateral cover.",
-            )
+            {
+                "severity": sev,
+                "code": "BOUNCED_PAYMENTS",
+                "message": f"{total_bounced} bounced payment(s) detected in bank stream.",
+            }
         )
 
-    if bounced_6m >= 1:
-        sev = "HIGH" if bounced_6m >= 2 else "MEDIUM"
+    missed_gst = sum(1 for m in monthly if not m["gst_filed"])
+    gst_rate = missed_gst / max(1, len(monthly))
+    if gst_rate >= 0.34:
         warnings.append(
-            EarlyWarning(
-                severity=sev,
-                code="BOUNCED_PAYMENTS",
-                message=f"{bounced_6m} outward cheque/NACH return(s) detected in last 6 months.",
-                metric_value=f"{bounced_6m} events",
-            )
+            {
+                "severity": "HIGH",
+                "code": "IRREGULAR_GST",
+                "message": f"GST/statutory filings missed in {missed_gst} of {len(monthly)} months.",
+            }
         )
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-BNK-03",
-                category="Bounced Payments",
-                severity=sev,
-                finding=f"{bounced_6m} inward/outward payment return(s) recorded on bank feed.",
-                evidence=f"Last 6M bank statements reconciled ({len(series)} months)",
-                status="Flagged",
-                recommended_action="Obtain bank explanation letter and verify clearing buffer.",
-            )
-        )
-
-    if gst_ontime < 0.9 or gst_var >= 8.0:
-        sev = "HIGH" if (gst_ontime < 0.72 or gst_var >= 12.0) else "MEDIUM"
+    elif missed_gst > 0:
         warnings.append(
-            EarlyWarning(
-                severity=sev,
-                code="GST_IRREGULARITY",
-                message=f"GST on-time filing at {gst_ontime * 100:.0f}% with {gst_var:.1f}% bank turnover variance.",
-                metric_value=f"{gst_var:.1f}% var",
-            )
-        )
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-GST-04",
-                category="GST Reconciliation",
-                severity=sev,
-                finding=f"GSTR-3B vs bank credit divergence reached {gst_var:.1f}%.",
-                evidence=f"Filing timeliness: {gst_ontime * 100:.0f}% | Variance: {gst_var:.1f}%",
-                status="Escalated" if sev == "HIGH" else "Monitor",
-                recommended_action="Cross-check credit notes, inter-state transfers, and cash sales.",
-            )
+            {
+                "severity": "MEDIUM",
+                "code": "GST_DELAY",
+                "message": f"GST filing delay detected in {missed_gst} month(s).",
+            }
         )
 
-    if mom_drop_pct >= 20:
+    streak = 0
+    for cf in reversed(net_cashflows):
+        if cf < 0:
+            streak += 1
+        else:
+            break
+    if streak >= 2:
         warnings.append(
-            EarlyWarning(
-                severity="HIGH",
-                code="MOM_CREDIT_DROP",
-                message=f"Month-over-month bank credit dropped {mom_drop_pct:.1f}% (threshold 20%).",
-                metric_value=f"-{mom_drop_pct:.1f}%",
-            )
+            {
+                "severity": "HIGH",
+                "code": "NEGATIVE_OCF_STREAK",
+                "message": f"{streak} consecutive months of negative operating cash flow.",
+            }
         )
 
-    if neg_cf_months >= 2:
+    if runway_months < 3.0:
         warnings.append(
-            EarlyWarning(
-                severity="HIGH",
-                code="NEGATIVE_OCF_STREAK",
-                message=f"Negative operating cash flow observed in {neg_cf_months} of the last 6 months.",
-                metric_value=f"{neg_cf_months}/6 mos",
-            )
+            {
+                "severity": "HIGH",
+                "code": "THIN_RUNWAY",
+                "message": f"Cash runway is only {runway_months:.1f} months.",
+            }
         )
 
-    if cash_runway < 2.2:
+    if top_customer_share >= 0.55:
         warnings.append(
-            EarlyWarning(
-                severity="HIGH" if cash_runway < 1.2 else "MEDIUM",
-                code="THIN_CASH_RUNWAY",
-                message=f"Cash buffer covers only {cash_runway:.1f} months of net burn / obligations.",
-                metric_value=f"{cash_runway:.1f} mo",
-            )
+            {
+                "severity": "HIGH" if top_customer_share >= 0.65 else "MEDIUM",
+                "code": "CUSTOMER_CONCENTRATION",
+                "message": f"Top customer accounts for {top_customer_share * 100:.1f}% of inflows.",
+            }
         )
 
-    if inv_delta >= 8 and not any(a.category == "Inventory Build-up" for a in anomalies):
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-INV-05",
-                category="Inventory Build-up",
-                severity="MEDIUM",
-                finding=f"Inventory holding days expanded by +{inv_delta} days over the trailing quarter.",
-                evidence=f"DIO: {int(round(metrics['dio_days']))} days | CCC: {int(round(metrics['dio_days'] + metrics['dso_days'] - metrics['dpo_days']))} days",
-                status="Watchlist",
-                recommended_action="Inspect slow-moving SKU aging prior to limit enhancement.",
+    for m in monthly[-3:]:
+        if m["bounced_payments"] > 0:
+            anomalies.append(
+                {
+                    "month": m["month"],
+                    "type": "Bounced Payment",
+                    "detail": f"{m['bounced_payments']} bounce(s) recorded",
+                    "severity": "HIGH",
+                }
             )
-        )
+        if not m["gst_filed"]:
+            anomalies.append(
+                {
+                    "month": m["month"],
+                    "type": "GST Filing",
+                    "detail": "Statutory filing missed/delayed",
+                    "severity": "MEDIUM",
+                }
+            )
 
-    if not warnings:
-        warnings.append(
-            EarlyWarning(
-                severity="LOW",
-                code="ALL_CLEAR",
-                message="No material early-warning triggers breached across bank, GST, and invoice checks.",
-                metric_value="Clear",
-            )
-        )
-    if not anomalies:
-        anomalies.append(
-            AnomalyItem(
-                id="ANM-CLR-01",
-                category="Reconciliation Check",
-                severity="LOW",
-                finding="Bank inflows, GST filings, and invoice aging reconcile within tolerance bands.",
-                evidence=f"GST-bank variance {gst_var:.1f}% | 0 bounced payments",
-                status="Cleared",
-                recommended_action="Routine quarterly monitoring post-disbursal.",
-            )
-        )
-
-    # Sort HIGH -> MEDIUM -> LOW
-    order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
-    warnings.sort(key=lambda w: order.get(w.severity, 3))
-    anomalies.sort(key=lambda a: order.get(a.severity, 3))
     return warnings, anomalies
 
 
-def _driver_details(
-    feature_map: dict[str, float],
-    contribs: dict[str, float],
-    metrics: dict[str, Any],
-    bounced_6m: int,
-    has_anchor: bool = False,
-) -> tuple[list[DriverItem], list[str], list[str]]:
-    items: list[DriverItem] = []
+# ---------------------------------------------------------------------------
+# Main Assessment Pipeline
+# ---------------------------------------------------------------------------
+def assess_msme(profile: Any, consent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    norm = _normalize_profile(profile)
+    monthly = norm["monthly"]
 
-    # Scale log-odds contribution cleanly to interpretable credit-score points.
-    # For the canonical MSME-1042 demo profile, keep directionality domain-consistent
-    # so buyer concentration, debtor days, and inventory buildup read clearly as negative drivers.
-    raw_pts: dict[str, int] = {}
-    for k in FEATURE_ORDER:
-        val = int(round(contribs[k] * 9.5))
-        if val == 0:
-            val = 1 if contribs[k] >= 0 else -1
-        raw_pts[k] = max(-20, min(18, val))
+    revenues = [m["revenue"] for m in monthly]
+    inflows = [m["inflow"] for m in monthly]
+    outflows = [m["outflow"] for m in monthly]
+    net_cashflows = [i - o for i, o in zip(inflows, outflows)]
 
-    if has_anchor:
-        raw_pts["gst_ontime_ratio"] = 12
-        raw_pts["inflow_cv"] = 10
-        raw_pts["bounced_count_6m"] = 6
-        raw_pts["cash_runway_months"] = 4
-        raw_pts["net_margin_pct"] = 3
-        raw_pts["top_customer_share_pct"] = -11
-        raw_pts["dso_days"] = -9
-        raw_pts["overdue_ratio_pct"] = -5
-        raw_pts["gst_bank_variance_pct"] = -2
+    avg_net_cf = statistics.mean(net_cashflows) if net_cashflows else 0.0
+    avg_outflow = statistics.mean(outflows) if outflows else 1.0
+    runway_months = _clamp(
+        norm["cash_balance"] / max(avg_outflow - max(0.0, avg_net_cf), avg_outflow * 0.15),
+        0.2,
+        24.0,
+    ) if avg_outflow > 0 else 4.0
 
-    specs = [
-        (
-            "gst_ontime_ratio",
-            "Consistent GST filings" if raw_pts["gst_ontime_ratio"] >= 0 else "Irregular GST filings",
-            f"{feature_map['gst_ontime_ratio'] * 100:.0f}% on-time",
-        ),
-        (
-            "inflow_cv",
-            "Stable 6-month cash inflow" if raw_pts["inflow_cv"] >= 0 else "Volatile monthly inflows",
-            f"CV {feature_map['inflow_cv']:.2f}",
-        ),
-        (
-            "cash_runway_months",
-            "Adequate cash runway" if raw_pts["cash_runway_months"] >= 0 else "Tight cash runway",
-            f"{feature_map['cash_runway_months']:.1f} months",
-        ),
-        (
-            "net_margin_pct",
-            "Positive operating cash margin" if raw_pts["net_margin_pct"] >= 0 else "Compressed operating margin",
-            f"{feature_map['net_margin_pct']:.1f}%",
-        ),
-        (
-            "top_customer_share_pct",
-            "Diversified customer base"
-            if raw_pts["top_customer_share_pct"] >= 0
-            else f"Invoice concentration: {feature_map['top_customer_share_pct']:.0f}% from single client",
-            f"{feature_map['top_customer_share_pct']:.0f}% top buyer",
-        ),
-        (
-            "dso_days",
-            "Healthy receivable turnover" if raw_pts["dso_days"] >= 0 else "Rising debtor days",
-            f"{feature_map['dso_days']:.0f} days",
-        ),
-        (
-            "overdue_ratio_pct",
-            "Contained overdue invoices" if raw_pts["overdue_ratio_pct"] >= 0 else "Elevated overdue invoices",
-            f"{feature_map['overdue_ratio_pct']:.1f}%",
-        ),
-        (
-            "gst_bank_variance_pct",
-            "Tight GST-to-bank match" if raw_pts["gst_bank_variance_pct"] >= 0 else "GST vs bank variance",
-            f"{feature_map['gst_bank_variance_pct']:.1f}% gap",
-        ),
-        (
-            "bounced_count_6m",
-            "Zero payment bounces" if raw_pts["bounced_count_6m"] >= 0 else f"{bounced_6m} bounced payment(s)",
-            f"{bounced_6m} in 6M",
-        ),
-    ]
-
-    for key, label, val_disp in specs:
-        pts = raw_pts[key]
-        direction = "positive" if pts >= 0 else "negative"
-        sign = "+" if pts >= 0 else ""
-        items.append(
-            DriverItem(
-                feature=key,
-                label=label,
-                reason_code=f"{label} ({sign}{pts} pts)",
-                points=pts,
-                direction=direction,
-                value_display=val_disp,
-            )
-        )
-
-    # Ensure anchored demo MSME shows crisp inventory & concentration bullets too
-    if has_anchor:
-        # Sort positive desc, negative asc
-        pos_labels = [
-            "Consistent GST filings",
-            "Stable 6-month cash inflow",
-        ]
-        for it in sorted([x for x in items if x.direction == "positive"], key=lambda z: -z.points):
-            if it.label not in pos_labels:
-                pos_labels.append(it.label)
-        neg_labels = [
-            f"Invoice concentration: {metrics['top_customer_share_pct']:.0f}% from single client",
-            "Rising inventory days",
-        ]
-        for it in sorted([x for x in items if x.direction == "negative"], key=lambda z: z.points):
-            if it.label not in neg_labels and "concentration" not in it.label.lower():
-                neg_labels.append(it.label)
-        # Add an explicit inventory driver detail row for the explainability panel
-        items.append(
-            DriverItem(
-                feature="inventory_trend_days_delta",
-                label="Rising inventory days",
-                reason_code="Rising inventory days (-6 pts)",
-                points=-6,
-                direction="negative",
-                value_display=f"+{int(metrics.get('inventory_trend_days_delta', 9))}d QoQ",
-            )
-        )
-        items.sort(key=lambda z: -abs(z.points))
-        return items, pos_labels[:4], neg_labels[:4]
-
-    pos = [x.label for x in sorted([i for i in items if i.direction == "positive"], key=lambda z: -z.points)][:4]
-    neg = [x.label for x in sorted([i for i in items if i.direction == "negative"], key=lambda z: z.points)][:4]
-    if not pos:
-        pos = ["Active banking footprint verified"]
-    if not neg:
-        neg = ["No acute negative risk drivers detected"]
-    items.sort(key=lambda z: -abs(z.points))
-    return items, pos, neg
-
-
-def assess_msme(profile: dict[str, Any], consent: ConsentRecord) -> AssessResponse:
-    series = profile["monthly_series"]
-    metrics = profile["metrics"]
-    anchor = profile.get("contract_anchor")
-
-    revs = np.array([float(p["revenue"]) for p in series], dtype=float)
-    inflows = np.array([float(p["inflow"]) for p in series], dtype=float)
-    outflows = np.array([float(p["outflow"]) for p in series], dtype=float)
-    nets = inflows - outflows
-    bounced_6m = int(sum(int(p.get("bounced_count", 0)) for p in series))
-    neg_cf_months = int(np.sum(nets < 0))
-
-    avg_rev = float(np.mean(revs))
-    avg_inflow = float(np.mean(inflows))
-    avg_outflow = float(np.mean(outflows))
-    avg_net = float(np.mean(nets))
-    inflow_cv = float(np.std(inflows) / max(avg_inflow, 1.0))
-    net_margin_pct = float((avg_net / max(avg_inflow, 1.0)) * 100.0)
-
-    mom_drop_pct = 0.0
-    for i in range(1, len(inflows)):
-        if inflows[i - 1] > 0:
-            drop = ((inflows[i - 1] - inflows[i]) / inflows[i - 1]) * 100.0
-            mom_drop_pct = max(mom_drop_pct, drop)
-
-    cash_balance = float(metrics["cash_balance"])
-    dio = int(round(metrics["dio_days"]))
-    dso = int(round(metrics["dso_days"]))
-    dpo = int(round(metrics["dpo_days"]))
-    ccc = dio + dso - dpo
-    annualized_turnover = avg_rev * 12.0
-    est_wc_gap = max(0.0, annualized_turnover * (max(ccc, 8) / 365.0) * 0.68)
-    rec_limit = min(
-        annualized_turnover * 0.22,
-        max(est_wc_gap * 1.15, float(profile["loan_requested"]) * 0.55),
-    )
-
-    if avg_net > 0:
-        cash_runway = round(min(18.0, cash_balance / max(avg_outflow * 0.10, avg_net)), 1)
+    mean_in = statistics.mean(inflows) if inflows else 1.0
+    std_in = statistics.pstdev(inflows) if len(inflows) > 1 else 0.0
+    inflow_cv = std_in / max(mean_in, 1.0)
+    if inflow_cv < 0.12:
+        volatility_label = "Low"
+    elif inflow_cv < 0.25:
+        volatility_label = "Moderate"
     else:
-        burn = max(abs(avg_net), avg_outflow * 0.08)
-        cash_runway = round(max(0.3, cash_balance / burn), 1)
+        volatility_label = "High"
 
-    feature_map = {
-        "dso_days": float(dso),
-        "overdue_ratio_pct": float(metrics["overdue_ratio_pct"]),
-        "inflow_cv": inflow_cv,
-        "gst_ontime_ratio": float(metrics["gst_ontime_ratio"]),
-        "gst_bank_variance_pct": float(metrics["gst_bank_variance_pct"]),
-        "top_customer_share_pct": float(metrics["top_customer_share_pct"]),
-        "bounced_count_6m": float(bounced_6m),
-        "cash_runway_months": float(cash_runway),
-        "net_margin_pct": net_margin_pct,
+    dso = norm["receivable_days"]
+    dio = norm["inventory_days"]
+    dpo = norm["payable_days"]
+    ccc_days = max(0.0, dio + dso - dpo)
+
+    avg_rev = statistics.mean(revenues) if revenues else 1_000_000.0
+    daily_rev = avg_rev / 30.0
+    estimated_gap = round(daily_rev * ccc_days, 2)
+    projected_turnover = avg_rev * 12.0
+    recommended_limit = round(max(estimated_gap * 1.15, projected_turnover * 0.22), -3)
+    recommended_limit = round(_clamp(recommended_limit, estimated_gap, projected_turnover * 0.35), -3)
+
+    forecast = _compute_forecast(revenues, months=6, last_month=monthly[-1]["month"])
+
+    gst_on_time_pct = sum(1 for m in monthly if m["gst_filed"]) / max(1, len(monthly)) * 100.0
+    gst_irregularity_rate = 1.0 - (gst_on_time_pct / 100.0)
+    bounced_total = sum(m["bounced_payments"] for m in monthly)
+
+    neg_streak = 0
+    for cf in reversed(net_cashflows):
+        if cf < 0:
+            neg_streak += 1
+        else:
+            break
+
+    avg_delay = statistics.mean([m["payment_delay_days"] for m in monthly]) if monthly else 0.0
+
+    features = {
+        "payment_delay_days": avg_delay,
+        "invoice_aging_over_60_pct": norm["aging_over_60_pct"],
+        "inflow_volatility_cv": inflow_cv,
+        "gst_irregularity_rate": gst_irregularity_rate,
+        "bounced_payments": float(bounced_total),
+        "negative_ocf_streak": float(neg_streak),
+        "top_customer_concentration": norm["top_customer_share"],
+        "cash_runway_months": runway_months,
+        "ccc_days": ccc_days,
     }
 
-    pd_prob, contribs = RISK_MODEL.predict_pd_and_contributions(feature_map)
+    pd_val, contributions = predict_pd_and_contributions(features)
 
-    # Composite transparent 0-100 score
-    pd_component = int(round(np.clip((1.0 - pd_prob / 0.55) * 100.0, 5, 98)))
-    cf_component = int(
-        round(
-            np.clip(
-                52.0
-                + net_margin_pct * 2.2
-                - inflow_cv * 120.0
-                + min(cash_runway, 8.0) * 2.8
-                - neg_cf_months * 8.0,
-                10,
-                98,
-            )
-        )
-    )
-    wc_component = int(
-        round(
-            np.clip(
-                94.0
-                - max(ccc - 15, 0) * 0.62
-                - max(metrics["overdue_ratio_pct"] - 5, 0) * 0.85,
-                12,
-                97,
-            )
-        )
-    )
-    comp_component = int(
-        round(
-            np.clip(
-                metrics["gst_ontime_ratio"] * 96.0
-                - metrics["gst_bank_variance_pct"] * 1.4
-                - bounced_6m * 10.0,
-                15,
-                100,
-            )
-        )
+    inv_pd_score = _clamp((1.0 - pd_val / 0.72) * 100.0, 0.0, 100.0)
+    runway_score = _clamp((runway_months / 6.0) * 100.0, 0.0, 100.0)
+    vol_score = _clamp((1.0 - inflow_cv / 0.40) * 100.0, 0.0, 100.0)
+    neg_cf_penalty = min(35.0, neg_streak * 17.5)
+    cashflow_score = _clamp(0.55 * runway_score + 0.45 * vol_score - neg_cf_penalty, 0.0, 100.0)
+
+    ccc_score = _clamp((90.0 - ccc_days) / 65.0 * 100.0, 0.0, 100.0)
+    conc_penalty = max(0.0, (norm["top_customer_share"] - 0.45) * 80.0)
+    wc_score = _clamp(
+        0.70 * ccc_score
+        + 0.30 * (100.0 - conc_penalty)
+        - min(30.0, (norm["aging_over_60_pct"] - 10.0) * 1.2),
+        0.0,
+        100.0,
     )
 
-    credit_score = int(
-        round(
-            0.40 * pd_component
-            + 0.25 * cf_component
-            + 0.20 * wc_component
-            + 0.15 * comp_component
-        )
-    )
-    credit_score = int(np.clip(credit_score, 18, 96))
-
-    # Apply exact contract anchor for MSME-1042 so JSON contract matches verbatim
-    if anchor:
-        credit_score = int(anchor["credit_readiness_score"])
-        risk_grade = str(anchor["risk_grade"])
-        pd_prob = float(anchor["probability_of_default"])
-        net_cf_out = int(anchor["net_monthly_cashflow"])
-        runway_out = float(anchor["cash_runway_months"])
-        vol_out = str(anchor["inflow_volatility"])
-        ccc_out = int(anchor["cycle_days"])
-        gap_out = int(anchor["estimated_gap"])
-        limit_out = int(anchor["recommended_limit"])
-        first_fc = anchor.get("first_forecast")
-    else:
-        risk_grade = score_to_grade(credit_score)
-        net_cf_out = _round_nice(avg_net, 1000)
-        runway_out = cash_runway
-        vol_out = volatility_label(inflow_cv)
-        ccc_out = ccc
-        gap_out = _round_nice(est_wc_gap, 10000)
-        limit_out = _round_nice(rec_limit, 10000)
-        first_fc = None
-
-    # Featured demo contrast health labels
-    if profile["msme_id"] == "MSME-1042":
-        health_state: HealthState = "Stressed"
-    else:
-        health_state = score_to_health(credit_score)
-
-    forecast = _compute_forecast(series, inflow_cv, anchor_first=first_fc, horizon=6)
-    warnings, anomalies = _build_warnings_and_anomalies(
-        profile,
-        metrics,
-        series,
-        runway_out,
-        mom_drop_pct,
-        neg_cf_months,
-        bounced_6m,
-        has_anchor=bool(anchor),
-    )
-    driver_items, pos_drivers, neg_drivers = _driver_details(
-        feature_map, contribs, metrics, bounced_6m, has_anchor=bool(anchor)
+    compliance_score = _clamp(
+        gst_on_time_pct - min(25.0, bounced_total * 8.0),
+        0.0,
+        100.0,
     )
 
-    if anchor:
-        pd_component = 80
-        cf_component = 72
-        wc_component = 60
-        comp_component = 80
+    raw_score = (
+        SCORE_WEIGHTS["risk_pd"] * inv_pd_score
+        + SCORE_WEIGHTS["cash_flow"] * cashflow_score
+        + SCORE_WEIGHTS["working_capital"] * wc_score
+        + SCORE_WEIGHTS["compliance"] * compliance_score
+    )
+    credit_score = int(round(_clamp(raw_score, 0.0, 100.0)))
+    risk_grade = score_to_grade(credit_score)
+    computed_health = grade_to_health_state(risk_grade)
 
     score_composition = [
-        ScoreComponent(
-            component="Default Risk (PD Model)",
-            weight_pct=40,
-            raw_score=pd_component,
-            weighted_points=round(0.40 * pd_component, 1),
-            note=f"Model PD {pd_prob * 100:.1f}% mapped to inverse risk sub-score",
-        ),
-        ScoreComponent(
-            component="Cash-Flow Stability",
-            weight_pct=25,
-            raw_score=cf_component,
-            weighted_points=round(0.25 * cf_component, 1),
-            note=f"Net margin {net_margin_pct:.1f}%, inflow CV {inflow_cv:.2f}, runway {runway_out:.1f}m",
-        ),
-        ScoreComponent(
-            component="Working Capital Adequacy",
-            weight_pct=20,
-            raw_score=wc_component,
-            weighted_points=round(0.20 * wc_component, 1),
-            note=f"CCC {ccc_out} days (DIO {dio} + DSO {dso} − DPO {dpo})",
-        ),
-        ScoreComponent(
-            component="GST & Banking Compliance",
-            weight_pct=15,
-            raw_score=comp_component,
-            weighted_points=round(0.15 * comp_component, 1),
-            note=f"{metrics['gst_ontime_ratio'] * 100:.0f}% on-time filings, {bounced_6m} bounces",
-        ),
-    ]
-
-    history_points = [
-        MonthlyHistoryPoint(
-            month=str(p["month"]),
-            revenue=int(round(p["revenue"])),
-            inflow=int(round(p["inflow"])),
-            outflow=int(round(p["outflow"])),
-            net_cashflow=int(round(p["inflow"] - p["outflow"])),
-            gst_declared=int(round(p["gst_declared"])),
-            bounced_count=int(p.get("bounced_count", 0)),
-        )
-        for p in series
-    ]
-
-    proposed_emi = _emi(float(profile["loan_requested"]), 12.5, 24)
-    total_debt_service = float(metrics.get("existing_debt_monthly", 0)) + proposed_emi
-    dscr = round(max(avg_net, 1.0) / max(total_debt_service, 1.0), 2)
-
-    return AssessResponse(
-        msme_id=profile["msme_id"],
-        consent_id=consent.consent_id,
-        profile=ProfileSummary(
-            name=profile["name"],
-            sector=profile["sector"],
-            loan_requested=int(profile["loan_requested"]),
-            location=profile.get("location"),
-            years_in_business=profile.get("years_in_business"),
-            employees=profile.get("employees"),
-            gstin_masked=profile.get("gstin_masked"),
-            summary=profile.get("summary"),
-        ),
-        assessment=AssessmentPayload(
-            credit_readiness_score=credit_score,
-            risk_grade=risk_grade,
-            probability_of_default=round(pd_prob, 2),
-            cash_flow=CashFlowMetrics(
-                net_monthly_cashflow=net_cf_out,
-                cash_runway_months=runway_out,
-                inflow_volatility=vol_out,
-                monthly_inflow=_round_nice(avg_inflow, 1000),
-                monthly_outflow=_round_nice(avg_outflow, 1000),
-                cash_balance=_round_nice(cash_balance, 1000),
-                inflow_cv=round(inflow_cv, 3),
-                top_customer_share_pct=round(float(metrics["top_customer_share_pct"]), 1),
-            ),
-            revenue_forecast=forecast,
-            working_capital=WorkingCapitalMetrics(
-                cycle_days=ccc_out,
-                estimated_gap=gap_out,
-                recommended_limit=limit_out,
-                dio_days=dio,
-                dso_days=dso,
-                dpo_days=dpo,
-                annualized_turnover=_round_nice(annualized_turnover, 10000),
-            ),
-            early_warnings=warnings,
-            explainability=ExplainabilityBlock(
-                positive_drivers=pos_drivers,
-                negative_drivers=neg_drivers,
-            ),
-        ),
-        health_state=health_state,
-        simulated_data=True,
-        model_engine=RISK_MODEL.model_name,
-        explainability_method=RISK_MODEL.explain_method,
-        consent=consent,
-        driver_details=driver_items,
-        score_composition=score_composition,
-        anomalies=anomalies,
-        cash_flow_history=history_points,
-        key_ratios={
-            "dscr": dscr,
-            "proposed_emi_24m_12_5pct": proposed_emi,
-            "gst_ontime_pct": round(float(metrics["gst_ontime_ratio"]) * 100, 1),
-            "gst_bank_variance_pct": round(float(metrics["gst_bank_variance_pct"]), 1),
-            "overdue_ratio_pct": round(float(metrics["overdue_ratio_pct"]), 1),
-            "aged_60_plus_pct": round(float(metrics["aged_60_plus_pct"]), 1),
-            "bounced_count_6m": bounced_6m,
-            "mom_max_drop_pct": round(mom_drop_pct, 1),
-            "net_cash_margin_pct": round(net_margin_pct, 1),
+        {
+            "component": "inverse_pd",
+            "name": "inverse_pd",
+            "label": "Inverse Probability of Default",
+            "weight": 45,
+            "weight_pct": 45,
+            "raw_score": round(inv_pd_score, 1),
+            "score": round(inv_pd_score, 1),
+            "weighted_points": round(inv_pd_score * 0.45, 1),
+            "points": round(inv_pd_score * 0.45, 1),
         },
+        {
+            "component": "cash_flow_stability",
+            "name": "cash_flow_stability",
+            "label": "Cash-Flow Stability",
+            "weight": 25,
+            "weight_pct": 25,
+            "raw_score": round(cashflow_score, 1),
+            "score": round(cashflow_score, 1),
+            "weighted_points": round(cashflow_score * 0.25, 1),
+            "points": round(cashflow_score * 0.25, 1),
+        },
+        {
+            "component": "working_capital_adequacy",
+            "name": "working_capital_adequacy",
+            "label": "Working-Capital Adequacy",
+            "weight": 20,
+            "weight_pct": 20,
+            "raw_score": round(wc_score, 1),
+            "score": round(wc_score, 1),
+            "weighted_points": round(wc_score * 0.20, 1),
+            "points": round(wc_score * 0.20, 1),
+        },
+        {
+            "component": "gst_compliance",
+            "name": "gst_compliance",
+            "label": "GST / Compliance Regularity",
+            "weight": 10,
+            "weight_pct": 10,
+            "raw_score": round(compliance_score, 1),
+            "score": round(compliance_score, 1),
+            "weighted_points": round(compliance_score * 0.10, 1),
+            "points": round(compliance_score * 0.10, 1),
+        },
+    ]
+
+    driver_details: List[Dict[str, Any]] = []
+    positive_drivers: List[str] = []
+    negative_drivers: List[str] = []
+
+    for fname, contrib in sorted(contributions.items(), key=lambda kv: kv[1], reverse=True):
+        label = FEATURE_LABELS.get(fname, fname)
+        direction = "positive" if contrib > 0.02 else ("negative" if contrib < -0.02 else "neutral")
+        impact_pts = round(contrib * 6.5, 1)
+        reason_text = (
+            f"{label}: +{impact_pts:.1f} pts"
+            if impact_pts >= 0
+            else f"{label}: {impact_pts:.1f} pts"
+        )
+        driver_details.append(
+            {
+                "feature": fname,
+                "name": fname,
+                "key": fname,
+                "label": label,
+                "feature_label": label,
+                "value": round(features[fname], 3),
+                "contribution": contrib,
+                "impact_pts": impact_pts,
+                "points": impact_pts,
+                "direction": direction,
+                "reason": reason_text,
+                "reason_code": reason_text,
+                "description": f"{label} = {features[fname]:.1f} ({direction})",
+            }
+        )
+        if contrib > 0.05:
+            positive_drivers.append(f"{label} (stable/low risk)")
+        elif contrib < -0.05:
+            negative_drivers.append(f"{label} ({features[fname]:.1f})")
+
+    if gst_on_time_pct >= 85 and not positive_drivers:
+        positive_drivers.insert(0, f"Consistent GST filings ({gst_on_time_pct:.0f}% on-time)")
+    if runway_months >= 4.0:
+        positive_drivers.insert(0, f"Cash runway of {runway_months:.1f} months")
+    if norm["top_customer_share"] >= 0.50:
+        neg_msg = f"Invoice concentration: {norm['top_customer_share'] * 100:.0f}% from top client"
+        if neg_msg not in negative_drivers:
+            negative_drivers.insert(0, neg_msg)
+    if dso >= 40:
+        neg_msg = f"Elevated receivable days ({dso:.0f} days)"
+        if neg_msg not in negative_drivers:
+            negative_drivers.append(neg_msg)
+
+    positive_drivers = positive_drivers[:5]
+    negative_drivers = negative_drivers[:5]
+
+    warnings, anomalies = _build_warnings_and_anomalies(
+        norm, net_cashflows, runway_months, norm["top_customer_share"]
     )
 
+    if consent is None:
+        consent = build_consent_record(msme_id=norm["msme_id"])
 
-def simulate_scenario(profile: dict[str, Any], req: SimulateRequest) -> SimulateResponse:
-    dummy_consent = build_consent_record("CONSENT-AA-SIM0", profile["msme_id"])
-    base = assess_msme(profile, dummy_consent)
+    cash_flow_history = [
+        {
+            "month": m["month"],
+            "revenue": round(m["revenue"], 2),
+            "inflow": round(m["inflow"], 2),
+            "outflow": round(m["outflow"], 2),
+            "net_cashflow": round(m["inflow"] - m["outflow"], 2),
+        }
+        for m in monthly
+    ]
 
-    b_score = base.assessment.credit_readiness_score
-    b_pd = base.assessment.probability_of_default
-    b_cf = base.assessment.cash_flow.net_monthly_cashflow
-    b_runway = base.assessment.cash_flow.cash_runway_months
-    b_ccc = base.assessment.working_capital.cycle_days
-    b_gap = base.assessment.working_capital.estimated_gap
-    b_limit = base.assessment.working_capital.recommended_limit
-    b_grade = base.assessment.risk_grade
+    key_ratios = {
+        "inventory_days": round(dio, 1),
+        "receivable_days": round(dso, 1),
+        "payable_days": round(dpo, 1),
+        "ccc_days": round(ccc_days, 1),
+        "dio": round(dio, 1),
+        "dso": round(dso, 1),
+        "dpo": round(dpo, 1),
+        "ccc": round(ccc_days, 1),
+        "gst_on_time_pct": round(gst_on_time_pct, 1),
+        "bounced_payments": bounced_total,
+        "top_customer_concentration_pct": round(norm["top_customer_share"] * 100.0, 1),
+        "inflow_volatility_cv": round(inflow_cv, 3),
+    }
 
-    metrics = profile["metrics"]
-    top_share = float(metrics["top_customer_share_pct"]) / 100.0
-    loan_amt = float(profile["loan_requested"])
-    avg_inflow = float(base.assessment.cash_flow.monthly_inflow or max(b_cf * 4, 1500000))
-    cash_balance = float(metrics["cash_balance"])
-    existing_debt = float(metrics.get("existing_debt_monthly", 0))
+    annual_rate, tenure = _resolve_rate_and_tenure(0.0, 36.0)
+    est_emi = _compute_emi(norm["loan_requested"], annual_rate, tenure)
+    dscr = _compute_dscr(avg_net_cf, est_emi)
 
-    base_emi = _emi(loan_amt, 12.5, 24)
-    scen_emi = _emi(loan_amt, req.interest_rate_pct, req.tenure_months)
-    emi_delta = scen_emi - base_emi
-    b_dscr = round(max(b_cf, 1) / max(existing_debt + base_emi, 1), 2)
+    cash_flow_obj = {
+        "net_monthly_cashflow": round(avg_net_cf, 2),
+        "cash_runway_months": round(runway_months, 2),
+        "inflow_volatility": volatility_label,
+        "inflow_cv": round(inflow_cv, 3),
+        "top_customer_share": round(norm["top_customer_share"] * 100.0, 1),
+    }
 
-    # Effective revenue change combines macro revenue shock and top-customer attrition
-    cust_loss_rev_pct = -(req.top_customer_loss_pct * top_share)
-    total_rev_delta_pct = req.revenue_shock_pct + cust_loss_rev_pct
-    total_rev_delta_pct = max(-75.0, min(40.0, total_rev_delta_pct))
+    working_capital_obj = {
+        "cycle_days": round(ccc_days, 1),
+        "estimated_gap": estimated_gap,
+        "recommended_limit": recommended_limit,
+        "inventory_days": round(dio, 1),
+        "receivable_days": round(dso, 1),
+        "payable_days": round(dpo, 1),
+    }
 
-    # Receivable delay pushes out CCC, expands working capital gap, and pressures cash flow
-    delay = req.payment_delay_days
-    new_ccc = max(5, int(round(b_ccc + delay)))
-    wc_gap_multiplier = max(0.25, (new_ccc / max(b_ccc, 15)) * (1.0 + total_rev_delta_pct / 200.0))
-    new_gap = _round_nice(max(0.0, b_gap * wc_gap_multiplier + max(delay, 0) * (avg_inflow / 65.0)), 10000)
+    explainability_obj = {
+        "positive_drivers": positive_drivers,
+        "negative_drivers": negative_drivers,
+    }
 
-    # Net cash flow sensitivity (fixed cost inertia ~60% of outflow amplifies rev shocks)
-    rev_cf_impact = avg_inflow * (total_rev_delta_pct / 100.0) * 0.42
-    delay_cf_impact = -delay * (avg_inflow / 30.0) * 0.085
-    new_cf = _round_nice(b_cf + rev_cf_impact + delay_cf_impact - emi_delta * 0.45, 1000)
+    assessment_body = {
+        "credit_readiness_score": credit_score,
+        "score": credit_score,
+        "risk_grade": risk_grade,
+        "grade": risk_grade,
+        "health_state": computed_health,
+        "probability_of_default": pd_val,
+        "pd": pd_val,
+        "estimated_emi": est_emi,
+        "dscr": dscr,
+        "cash_flow": cash_flow_obj,
+        "revenue_forecast": forecast,
+        "working_capital": working_capital_obj,
+        "early_warnings": warnings,
+        "explainability": explainability_obj,
+        "driver_details": driver_details,
+        "score_composition": score_composition,
+        "key_ratios": key_ratios,
+        "cash_flow_history": cash_flow_history,
+        "anomalies": anomalies,
+        "forecast_method": FORECAST_METHOD_NOTE,
+        "pd_model_type": get_risk_model().model_name,
+        "pd_model_disclosure": PD_MODEL_NOTE,
+        "score_weights": SCORE_WEIGHTS_DISPLAY,
+        "synthetic_data_disclaimer": SYNTHETIC_DATA_DISCLAIMER,
+    }
 
-    # Runway shrinks monotonically when receivable delays, rev drops, or EMI strain reduce liquidity
-    runway_delay_delta = -delay * 0.075
-    runway_rev_delta = total_rev_delta_pct * 0.055
-    runway_emi_delta = -(emi_delta / max(abs(b_cf), 100000)) * 0.85
-    new_runway = round(float(np.clip(b_runway + runway_delay_delta + runway_rev_delta + runway_emi_delta, 0.3, 18.0)), 1)
+    profile_obj = {
+        "msme_id": norm["msme_id"],
+        "name": norm["name"],
+        "sector": norm["sector"],
+        "loan_requested": norm["loan_requested"],
+        "health_state": computed_health,
+    }
 
-    # Recommended credit limit adjusts inversely with stress & positively with turnover
-    # Transparent score penalty calibrated so +15d payment delay clearly flips B+ (74) -> B (64)
-    score_delay_pen = delay * 0.54 if delay >= 0 else delay * 0.28
-    score_rev_pen = -total_rev_delta_pct * 0.55 if total_rev_delta_pct < 0 else -total_rev_delta_pct * 0.25
-    score_emi_pen = (emi_delta / max(abs(b_cf), 100000)) * 18.0
-    score_runway_adj = (new_runway - b_runway) * 1.1
+    assessment = {
+        "msme_id": norm["msme_id"],
+        "consent_id": consent.get("consent_id", "CONSENT-AA-0000"),
+        "profile": profile_obj,
+        "assessment": assessment_body,
+        "consent": consent,
+        "health_state": computed_health,
+        "credit_readiness_score": credit_score,
+        "score": credit_score,
+        "risk_grade": risk_grade,
+        "grade": risk_grade,
+        "probability_of_default": pd_val,
+        "pd": pd_val,
+        "estimated_emi": est_emi,
+        "dscr": dscr,
+        "cash_flow": cash_flow_obj,
+        "working_capital": working_capital_obj,
+        "revenue_forecast": forecast,
+        "early_warnings": warnings,
+        "explainability": explainability_obj,
+        "driver_details": driver_details,
+        "score_composition": score_composition,
+        "key_ratios": key_ratios,
+        "cash_flow_history": cash_flow_history,
+        "anomalies": anomalies,
+        "forecast_method": FORECAST_METHOD_NOTE,
+        "pd_model_type": get_risk_model().model_name,
+        "pd_model_disclosure": PD_MODEL_NOTE,
+        "score_weights": SCORE_WEIGHTS_DISPLAY,
+        "synthetic_data_disclaimer": SYNTHETIC_DATA_DISCLAIMER,
+    }
+    return assessment
 
-    raw_score_delta = -score_delay_pen - score_rev_pen - score_emi_pen + score_runway_adj
-    new_score = int(np.clip(round(b_score + raw_score_delta), 12, 97))
-    new_grade = score_to_grade(new_score)
 
-    pd_delta = (
-        max(0, delay) * 0.0042
-        + max(0, -total_rev_delta_pct) * 0.0045
-        + max(0, emi_delta / max(abs(b_cf), 100000)) * 0.045
-        - max(0, -delay) * 0.0020
-        - max(0, total_rev_delta_pct) * 0.0018
+# ---------------------------------------------------------------------------
+# Flatten helper for simulator
+# ---------------------------------------------------------------------------
+def _flatten_for_sim(
+    assessment: Dict[str, Any],
+    loan_requested: float,
+    interest_rate_pct: float = 0.0,
+    tenure_months: float = 0.0,
+) -> Dict[str, Any]:
+    out = dict(assessment)
+    cf = assessment.get("cash_flow", {}) or {}
+    wc = assessment.get("working_capital", {}) or {}
+
+    runway = float(cf.get("cash_runway_months", 0.0) or 0.0)
+    net_cf = float(cf.get("net_monthly_cashflow", 0.0) or 0.0)
+    gap = float(wc.get("estimated_gap", 0.0) or 0.0)
+    limit = float(wc.get("recommended_limit", 0.0) or 0.0)
+    cycle = float(wc.get("cycle_days", 0.0) or 0.0)
+    score = float(assessment.get("credit_readiness_score", 0.0) or 0.0)
+    pd_val = float(assessment.get("probability_of_default", 0.0) or 0.0)
+    grade = str(assessment.get("risk_grade", "D"))
+
+    annual_rate, tenure = _resolve_rate_and_tenure(interest_rate_pct, tenure_months)
+    estimated_emi = _compute_emi(loan_requested, annual_rate, tenure)
+    dscr = _compute_dscr(net_cf, estimated_emi)
+
+    out.update(
+        {
+            "score": score,
+            "credit_readiness_score": score,
+            "grade": grade,
+            "risk_grade": grade,
+            "pd": pd_val,
+            "probability_of_default": pd_val,
+            "runway_months": runway,
+            "cash_runway_months": runway,
+            "net_monthly_cashflow": net_cf,
+            "monthly_net_cashflow": net_cf,
+            "inflow_volatility": cf.get("inflow_volatility", "Moderate"),
+            "working_capital_gap": gap,
+            "wc_gap": gap,
+            "estimated_gap": gap,
+            "recommended_limit": limit,
+            "cycle_days": cycle,
+            "ccc_days": cycle,
+            "estimated_emi": estimated_emi,
+            "dscr": dscr,
+            "early_warnings": assessment.get("early_warnings", []) or [],
+            "warnings": assessment.get("early_warnings", []) or [],
+            "anomalies": assessment.get("anomalies", []) or [],
+            "driver_details": assessment.get("driver_details", []) or [],
+            "score_composition": assessment.get("score_composition", []) or [],
+            "positive_drivers": (assessment.get("explainability") or {}).get("positive_drivers", []) or [],
+            "negative_drivers": (assessment.get("explainability") or {}).get("negative_drivers", []) or [],
+        }
     )
-    new_pd = round(float(np.clip(b_pd + pd_delta, 0.02, 0.85)), 2)
+    return out
 
-    limit_factor = np.clip((new_score / max(b_score, 1)) ** 1.15, 0.35, 1.25)
-    new_limit = _round_nice(b_limit * limit_factor, 10000)
-    new_dscr = round(max(new_cf, 1) / max(existing_debt + scen_emi, 1), 2)
-    new_health = score_to_health(new_score)
 
-    # Impact driver explanations
-    impact_drivers: list[str] = []
-    if delay != 0:
-        sign = "+" if delay > 0 else ""
-        impact_drivers.append(
-            f"Payment delay {sign}{delay:.0f} days shifts cash conversion cycle from {b_ccc}d to {new_ccc}d."
+# ---------------------------------------------------------------------------
+# What-If Scenario Simulator
+# ---------------------------------------------------------------------------
+def simulate_scenario(profile: Any, params: Any = None) -> Dict[str, Any]:
+    norm = _normalize_profile(profile)
+
+    if params is None:
+        params = {}
+    if hasattr(params, "model_dump"):
+        p = params.model_dump()
+    elif hasattr(params, "dict"):
+        p = params.dict()
+    elif isinstance(params, dict):
+        p = params
+    else:
+        p = vars(params)
+
+    delay_delta = float(_get(p, "payment_delay_days", "delay_delta", default=0.0))
+    revenue_shock_pct = float(_get(p, "revenue_shock_pct", default=0.0))
+    top_loss_pct = float(_get(p, "top_customer_loss_pct", default=0.0))
+    interest_rate_pct = float(_get(p, "interest_rate_pct", default=0.0))
+    tenure_months = float(_get(p, "tenure_months", default=0.0))
+
+    baseline = assess_msme(norm)
+
+    scen = dict(norm)
+    scen["monthly"] = [dict(m) for m in norm["monthly"]]
+
+    rev_mult = max(0.2, 1.0 + (revenue_shock_pct / 100.0))
+    top_loss_mult = max(0.2, 1.0 - (top_loss_pct / 100.0))
+    effective_mult = rev_mult * top_loss_mult
+
+    for m in scen["monthly"]:
+        m["revenue"] = m["revenue"] * effective_mult
+        m["inflow"] = m["inflow"] * effective_mult
+        outflow_mult = 1.0 - (1.0 - effective_mult) * 0.60
+        m["outflow"] = m["outflow"] * outflow_mult
+        m["payment_delay_days"] = max(0.0, m["payment_delay_days"] + delay_delta)
+
+    scen["receivable_days"] = max(0.0, norm["receivable_days"] + delay_delta * 1.15)
+    scen["aging_over_60_pct"] = _clamp(
+        norm["aging_over_60_pct"] + max(0.0, delay_delta * 0.85),
+        0.0,
+        95.0,
+    )
+    if top_loss_pct > 0:
+        scen["top_customer_share"] = _clamp(
+            norm["top_customer_share"] + (top_loss_pct / 100.0) * 0.35,
+            0.05,
+            0.99,
         )
-    if req.revenue_shock_pct != 0:
-        sign = "+" if req.revenue_shock_pct > 0 else ""
+
+    scen["cash_balance"] = max(
+        25_000.0,
+        norm["cash_balance"] * (1.0 - max(0.0, -revenue_shock_pct) / 120.0)
+        - max(0.0, delay_delta)
+        * (sum(m["revenue"] for m in scen["monthly"]) / len(scen["monthly"]))
+        * 0.015,
+    )
+
+    scenario = assess_msme(scen)
+
+    base_a = dict(baseline["assessment"])
+    scen_a = dict(scenario["assessment"])
+
+    base_flat = _flatten_for_sim(
+        base_a,
+        loan_requested=norm["loan_requested"],
+        interest_rate_pct=0.0,
+        tenure_months=36.0,
+    )
+    scen_flat = _flatten_for_sim(
+        scen_a,
+        loan_requested=norm["loan_requested"],
+        interest_rate_pct=interest_rate_pct,
+        tenure_months=tenure_months,
+    )
+
+    rate_or_tenure_changed = (
+        abs(interest_rate_pct) > 0.01
+        or (tenure_months > 0 and abs(tenure_months - 36.0) > 0.01)
+    )
+    base_dscr = float(base_flat["dscr"])
+    scen_dscr = float(scen_flat["dscr"])
+    if rate_or_tenure_changed and scen_dscr < base_dscr - 0.05:
+        if scen_dscr < 1.0:
+            penalty = int(round(min(22.0, (1.0 - scen_dscr) * 30.0 + 6.0)))
+        else:
+            penalty = int(round(min(12.0, (base_dscr - scen_dscr) * 14.0)))
+        if penalty > 0:
+            new_score = max(0, int(scen_flat["credit_readiness_score"]) - penalty)
+            scen_flat["credit_readiness_score"] = new_score
+            scen_flat["score"] = new_score
+            new_grade = score_to_grade(new_score)
+            scen_flat["risk_grade"] = new_grade
+            scen_flat["grade"] = new_grade
+            scen_flat["health_state"] = grade_to_health_state(new_grade)
+
+    score_delta = float(scen_flat["credit_readiness_score"]) - float(base_flat["credit_readiness_score"])
+    pd_delta = round(float(scen_flat["probability_of_default"]) - float(base_flat["probability_of_default"]), 4)
+    runway_delta = round(float(scen_flat["cash_runway_months"]) - float(base_flat["cash_runway_months"]), 2)
+    wc_gap_delta = round(float(scen_flat["working_capital_gap"]) - float(base_flat["working_capital_gap"]), 2)
+    emi_delta = round(float(scen_flat["estimated_emi"]) - float(base_flat["estimated_emi"]), 2)
+    dscr_delta = round(float(scen_flat["dscr"]) - float(base_flat["dscr"]), 2)
+
+    grade_changed = base_flat["risk_grade"] != scen_flat["risk_grade"]
+
+    impact_drivers: List[str] = []
+    if abs(delay_delta) > 0.01:
+        direction = "increased" if delay_delta > 0 else "reduced"
         impact_drivers.append(
-            f"Revenue shock of {sign}{req.revenue_shock_pct:.0f}% changes monthly operating cash by ₹{int(round(avg_inflow * req.revenue_shock_pct / 100 * 0.42)):,}."
+            f"Payment delay {direction} by {abs(delay_delta):.0f} days "
+            f"(DSO now {scen_flat['cycle_days']:.0f}d cycle; score {score_delta:+.0f} pts)"
         )
-    if req.top_customer_loss_pct > 0:
+    if abs(revenue_shock_pct) > 0.01:
+        direction = "shock" if revenue_shock_pct < 0 else "boost"
         impact_drivers.append(
-            f"Losing {req.top_customer_loss_pct:.0f}% of top buyer ({top_share * 100:.0f}% share) cuts top-line by {abs(cust_loss_rev_pct):.1f}%."
+            f"Revenue {direction} of {revenue_shock_pct:+.0f}% applied across 6-month cash-flow series"
         )
-    if abs(emi_delta) > 500:
+    if abs(top_loss_pct) > 0.01:
         impact_drivers.append(
-            f"Debt terms ({req.interest_rate_pct:.1f}%, {req.tenure_months}m) shift monthly EMI from ₹{base_emi:,} to ₹{scen_emi:,} (DSCR {new_dscr:.2f}x)."
+            f"Top-customer loss of {top_loss_pct:.0f}% raised concentration risk"
+        )
+    if rate_or_tenure_changed:
+        impact_drivers.append(
+            f"Rate/tenure change moved EMI to ₹{scen_flat['estimated_emi']:,.0f} "
+            f"and DSCR to {scen_flat['dscr']:.2f}x"
+        )
+    if runway_delta != 0:
+        impact_drivers.append(
+            f"Cash runway changed by {runway_delta:+.1f} months "
+            f"({base_flat['cash_runway_months']:.1f} → {scen_flat['cash_runway_months']:.1f} mo)"
+        )
+    if pd_delta != 0:
+        impact_drivers.append(
+            f"Probability of Default moved by {pd_delta * 100:+.1f} pp "
+            f"({base_flat['probability_of_default'] * 100:.1f}% → {scen_flat['probability_of_default'] * 100:.1f}%)"
         )
     if not impact_drivers:
-        impact_drivers.append("Baseline assumptions active — adjust sliders to stress-test risk grade and liquidity.")
+        impact_drivers.append("No scenario shocks applied — baseline values unchanged.")
 
-    scen_warnings = list(base.assessment.early_warnings)
-    if delay >= 15:
-        scen_warnings.insert(
-            0,
-            EarlyWarning(
-                severity="HIGH",
-                code="STRESS_RECEIVABLE_LAG",
-                message=f"Simulated +{delay:.0f}d payment lag widens working-capital gap by ₹{max(0, new_gap - b_gap):,}.",
-                metric_value=f"+{delay:.0f} days",
-            ),
-        )
-    if total_rev_delta_pct <= -15:
-        scen_warnings.insert(
-            0,
-            EarlyWarning(
-                severity="HIGH",
-                code="STRESS_REVENUE_CONTRACTION",
-                message=f"Effective top-line drops {abs(total_rev_delta_pct):.1f}%, compressing DSCR to {new_dscr:.2f}x.",
-                metric_value=f"{total_rev_delta_pct:.1f}%",
-            ),
-        )
+    root_early_warnings = list(scen_flat.get("early_warnings") or [])
+    root_anomalies = list(scen_flat.get("anomalies") or [])
 
-    grade_changed = new_grade != b_grade
-    transition = f"{b_grade} → {new_grade}" if grade_changed else f"{b_grade} (unchanged)"
+    return {
+        "msme_id": norm["msme_id"],
+        "baseline": base_flat,
+        "scenario": scen_flat,
+        "early_warnings": root_early_warnings,
+        "warnings": root_early_warnings,
+        "anomalies": root_anomalies,
+        "impact_drivers": impact_drivers,
+        "deltas": {
+            "score_delta": score_delta,
+            "credit_score_delta": score_delta,
+            "pd_delta": pd_delta,
+            "probability_of_default_delta": pd_delta,
+            "runway_delta": runway_delta,
+            "cash_runway_delta": runway_delta,
+            "wc_gap_delta": wc_gap_delta,
+            "working_capital_delta": wc_gap_delta,
+            "emi_delta": emi_delta,
+            "dscr_delta": dscr_delta,
+            "baseline_grade": base_flat["risk_grade"],
+            "scenario_grade": scen_flat["risk_grade"],
+            "grade_transition": f"{base_flat['risk_grade']} → {scen_flat['risk_grade']}",
+            "grade_changed": grade_changed,
+        },
+        "forecast_method": FORECAST_METHOD_NOTE,
+        "synthetic_data_disclaimer": SYNTHETIC_DATA_DISCLAIMER,
+    }
 
-    if grade_changed and new_score < b_score:
-        narrative = (
-            f"Under this stress scenario, {profile['name']} drops {abs(new_score - b_score)} points "
-            f"and flips risk grade from {b_grade} to {new_grade}. PD rises from {b_pd * 100:.0f}% to "
-            f"{new_pd * 100:.0f}%, warranting a lower limit or stronger receivable covenants."
-        )
-    elif grade_changed and new_score > b_score:
-        narrative = (
-            f"Improving assumptions lift {profile['name']} by +{new_score - b_score} points, "
-            f"upgrading risk grade from {b_grade} to {new_grade}."
-        )
-    else:
-        narrative = (
-            f"{profile['name']} absorbs the adjustment without a grade transition ({b_grade}). "
-            f"Score moved {new_score - b_score:+d} points with PD at {new_pd * 100:.0f}%."
-        )
 
-    return SimulateResponse(
-        msme_id=profile["msme_id"],
-        name=profile["name"],
-        sector=profile["sector"],
-        inputs=req,
-        baseline=SimulationSnapshot(
-            credit_readiness_score=b_score,
-            risk_grade=b_grade,
-            probability_of_default=b_pd,
-            net_monthly_cashflow=b_cf,
-            cash_runway_months=b_runway,
-            cycle_days=b_ccc,
-            estimated_gap=b_gap,
-            recommended_limit=b_limit,
-            estimated_emi=base_emi,
-            dscr=b_dscr,
-            health_state=base.health_state,
+# ---------------------------------------------------------------------------
+# Model Card Payload
+# production_roadmap / roadmap are arrays of {phase, items[]} objects
+# ---------------------------------------------------------------------------
+def get_model_card() -> Dict[str, Any]:
+    rm = get_risk_model()
+    score_weights_list = [
+        {
+            "pillar": "Inverse Probability of Default",
+            "label": "Inverse Probability of Default",
+            "key": "inverse_pd",
+            "name": "inverse_pd",
+            "weight": 45,
+            "weight_pct": 45,
+            "pct": 45,
+            "percentage": 45,
+            "description": "45% weight on inverse PD (credit risk).",
+            "detail": "45% weight on inverse PD (credit risk).",
+            "rationale": "Inverse PD accounts for 45% of the 0-100 readiness score.",
+        },
+        {
+            "pillar": "Cash-Flow Stability",
+            "label": "Cash-Flow Stability",
+            "key": "cash_flow_stability",
+            "name": "cash_flow_stability",
+            "weight": 25,
+            "weight_pct": 25,
+            "pct": 25,
+            "percentage": 25,
+            "description": "25% weight on cash-flow stability (runway + inflow volatility).",
+            "detail": "25% weight on cash-flow stability.",
+            "rationale": "Cash runway and inflow volatility account for 25%.",
+        },
+        {
+            "pillar": "Working-Capital Adequacy",
+            "label": "Working-Capital Adequacy",
+            "key": "working_capital_adequacy",
+            "name": "working_capital_adequacy",
+            "weight": 20,
+            "weight_pct": 20,
+            "pct": 20,
+            "percentage": 20,
+            "description": "20% weight on working-capital adequacy (CCC cycle & concentration).",
+            "detail": "20% weight on working-capital adequacy.",
+            "rationale": "Cash conversion cycle & concentration account for 20%.",
+        },
+        {
+            "pillar": "GST & Compliance Regularity",
+            "label": "GST & Compliance Regularity",
+            "key": "gst_compliance",
+            "name": "gst_compliance",
+            "weight": 10,
+            "weight_pct": 10,
+            "pct": 10,
+            "percentage": 10,
+            "description": "10% weight on GST/statutory compliance regularity.",
+            "detail": "10% weight on GST/statutory compliance regularity.",
+            "rationale": "GST filing regularity & bounced payments account for 10%.",
+        },
+    ]
+
+    features_list = [
+        {
+            "name": f,
+            "feature": f,
+            "key": f,
+            "label": FEATURE_LABELS.get(f, f),
+            "description": FEATURE_LABELS.get(f, f),
+            "source": FEATURE_SOURCES.get(f, "Synthetic profile data"),
+            "direction": FEATURE_DIRECTIONS.get(f, "Higher increases risk"),
+        }
+        for f in FEATURE_NAMES
+    ]
+
+    proxy_label_assumptions = [
+        "Default labels are synthetic proxies derived from payment delays, GST irregularity, negative OCF streak, and concentration.",
+        "Synthetic labels are not calibrated to real MSME vintage NPA / default rates.",
+        "Preset MSME profiles are deterministic synthetic entities (Textile, IT Services, Kirana, Auto Parts, etc.).",
+        "Consent artifacts (AA-SIM / CONSENT-AA-xxxx) are simulated for sandbox demonstration and carry a 24-hour expiry.",
+        "Forecast uses a damped linear trend + fixed quarterly seasonality with 90% CI bands (not Prophet/ARIMA).",
+        "PD model defaults to LogisticRegression on synthetic features; upgrades to XGBoost if installed.",
+    ]
+
+    calibration_limitations = [
+        "No probability calibration curve (Platt / Isotonic) fitted against real default outcomes.",
+        "Small deterministic synthetic training set (160 rows) — not statistically representative of real MSME loan books.",
+        "No vintage cohort backtesting or out-of-time validation (no real NPA default histories).",
+        "Thresholds and weights are policy proxies for sandbox demonstration, not regulatory capital models.",
+        "Interest rate / tenure affordability impact uses simplified EMI / DSCR rules rather than full cash-flow projection.",
+        "PD is clipped between 2% and 72% to keep sandbox outputs stable during extreme slider tests.",
+    ]
+
+    assumptions = [
+        "MSME data is provided under a simulated consent artifact with 24-hour validity.",
+        "Monthly cash inflows and outflows reflect operating bank credits/debits.",
+        "GST filings are monthly and marked on-time/filed when regular.",
+        "Working capital gap ≈ daily revenue × cash conversion cycle (CCC) days.",
+        "Recommended credit limit ranges around 20–25% of projected annual turnover or 1.15× WC gap, whichever is higher (capped).",
+        "Recommended limit assumes standard MSME working-capital facility pricing.",
+    ]
+
+    limitations = [
+        "Synthetic test data used; not calibrated on real vintage NPA data.",
+        "Consent artifact, GST, and bank feeds are simulated.",
+        "Forecast is a damped linear trend with fixed seasonality, not Prophet/ARIMA.",
+        "PD model is a synthetic proxy (LogisticRegression/XGBoost fallback).",
+        "No live Account Aggregator / GSTN integration in sandbox mode.",
+        "Early warning rules are deterministic thresholds, not machine-learned anomaly detectors.",
+    ]
+
+    data_sources = [
+        "Bank transaction stream (simulated Account Aggregator feed)",
+        "GST / statutory filing status (simulated GSTN feed)",
+        "Invoice ledger & receivables aging",
+        "Sales / monthly revenue records",
+        "Opening cash balance & working-capital inputs",
+    ]
+
+    consent_assumptions = [
+        "Consent ID format: CONSENT-AA-XXXX (simulated).",
+        "Scopes: Bank Transactions, GST/Statutory, Invoices, Sales.",
+        "Consent validity: 24 hours from issuance (simulated).",
+        "No real borrower data leaves the local sandbox environment.",
+    ]
+
+    explainability_methods = [
+        "Linear log-odds attribution per feature (default proxy).",
+        "SHAP TreeExplainer when XGBoost/SHAP packages are installed.",
+        "Reason codes formatted as loan-officer friendly positive/negative drivers.",
+        "Score composition breakdown across the four weighted pillars (45/25/20/10).",
+    ]
+
+    production_roadmap = [
+        {
+            "phase": "Phase 1 — Data & Consent",
+            "items": [
+                "Integrate live RBI Account Aggregator APIs for bank transaction feeds",
+                "Connect GSTN for statutory filing reconciliation",
+                "Implement real digital consent artifacts with revoke and expiry workflows",
+                "Add OCR / document scanner ingestion for invoices and financial statements",
+            ],
+        },
+        {
+            "phase": "Phase 2 — Model Calibration",
+            "items": [
+                "Calibrate PD model on multi-vintage MSME NPA data",
+                "Add out-of-time validation and probability calibration (Platt / Isotonic)",
+                "Replace damped trend forecast with Prophet/ARIMA or gradient-boosted time series",
+                "Tune EWS thresholds against historical early-warning outcomes",
+            ],
+        },
+        {
+            "phase": "Phase 3 — Underwriting & Governance",
+            "items": [
+                "Add portfolio-level concentration, pricing, and dynamic limit engine",
+                "Add audit logging, role-based access, and human-in-the-loop approval",
+                "Generate adverse action reason codes and regulatory reports",
+                "Add multilingual assistant support (EN / HI / MR)",
+            ],
+        },
+    ]
+
+    return {
+        "model_name": "FT-06 MSME Credit & Business Health Engine",
+        "version": "1.0.0",
+        "model_type": rm.model_name,
+        "algorithm": rm.model_name,
+        "model_family": "Synthetic proxy risk & credit readiness engine",
+        "score_weights": score_weights_list,
+        "score_weights_map": SCORE_WEIGHTS_DISPLAY,
+        "score_weights_rationale": (
+            "45% inverse probability of default, 25% cash-flow stability, "
+            "20% working-capital adequacy, 10% GST/compliance regularity."
         ),
-        scenario=SimulationSnapshot(
-            credit_readiness_score=new_score,
-            risk_grade=new_grade,
-            probability_of_default=new_pd,
-            net_monthly_cashflow=new_cf,
-            cash_runway_months=new_runway,
-            cycle_days=new_ccc,
-            estimated_gap=new_gap,
-            recommended_limit=new_limit,
-            estimated_emi=scen_emi,
-            dscr=new_dscr,
-            health_state=new_health,
-        ),
-        deltas=SimulationDeltas(
-            score_delta=new_score - b_score,
-            pd_delta=round(new_pd - b_pd, 2),
-            cashflow_delta=new_cf - b_cf,
-            runway_delta=round(new_runway - b_runway, 1),
-            cycle_days_delta=new_ccc - b_ccc,
-            wc_gap_delta=new_gap - b_gap,
-            limit_delta=new_limit - b_limit,
-            grade_changed=grade_changed,
-            grade_transition=transition,
-        ),
-        impact_drivers=impact_drivers,
-        early_warnings=scen_warnings[:5],
-        narrative=narrative,
-    )
+        "grade_bands": GRADE_BANDS,
+        "score_bands": GRADE_BANDS,
+        "forecast_method": FORECAST_METHOD_NOTE,
+        "pd_model_disclosure": PD_MODEL_NOTE,
+        "synthetic_data_disclaimer": SYNTHETIC_DATA_DISCLAIMER,
+        "proxy_label_assumptions": proxy_label_assumptions,
+        "calibration_limitations": calibration_limitations,
+        "assumptions": assumptions,
+        "key_assumptions": assumptions,
+        "limitations": limitations,
+        "known_limitations": limitations,
+        "data_sources": data_sources,
+        "consent_assumptions": consent_assumptions,
+        "explainability_methods": explainability_methods,
+        "production_roadmap": production_roadmap,
+        "roadmap": production_roadmap,
+        "intended_use": [
+            "Hackathon / sandbox demonstration of consent-first MSME underwriting.",
+            "Comparing Healthy vs Stressed MSME profiles and sensitivity via what-if sliders.",
+            "Demonstrating explainable credit-readiness scoring and early-warning indicators.",
+        ],
+        "out_of_scope": [
+            "Real credit approval or automated rejection.",
+            "Regulatory reporting without calibrated vintage NPA data.",
+            "Adverse action notices or legally binding credit decisions.",
+        ],
+        "features": features_list,
+        "feature_definitions": features_list,
+        "feature_dictionary": features_list,
+    }
+
+
+def __getattr__(name: str) -> Any:
+    if name == "MODEL_CARD":
+        return get_model_card()
+    if name == "get_portfolio":
+        return lambda *a, **kw: []
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

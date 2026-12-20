@@ -4,460 +4,427 @@ import csv
 import io
 import json
 import logging
-import random
-import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
-from .engines import (
-    FEATURE_LABELS,
-    FEATURE_ORDER,
-    RISK_MODEL,
-    assess_msme,
-    build_consent_record,
-    simulate_scenario,
-)
-from .schemas import (
-    AssessRequest,
-    AssessResponse,
-    ConsentRecord,
-    ConsentRequest,
-    PortfolioItem,
-    SimulateRequest,
-    SimulateResponse,
-)
-from .storage import (
-    get_consent,
-    get_custom_profile,
-    init_db,
-    list_custom_profiles,
-    save_consent,
-    save_custom_profile,
-)
-from .synthetic_data import PRESET_INDEX, PRESET_MSMES
+from . import engines
+from . import storage
+from . import synthetic_data
 
+logger = logging.getLogger("ft06.api")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("ft06.api")
 
 app = FastAPI(
     title="FT-06 — MSME Underwriting Sandbox API",
-    version="0.1.0",
+    version="1.0.0",
     description=(
-        "Consent-based MSME financial health, credit readiness scoring, explainability, "
-        "revenue forecasting, and what-if simulation sandbox. Synthetic data only."
+        "Consent-based MSME financial health, credit readiness scoring, "
+        "explainability, revenue forecasting, and what-if simulation sandbox. "
+        "Synthetic data only."
     ),
-    docs_url="/docs",
-    redoc_url="/redoc",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-    ],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
-    logger.info("FT-06 backend initialized | model=%s", RISK_MODEL.model_name)
+_MEM_CONSENTS: Dict[str, Dict[str, Any]] = {}
+_MEM_CUSTOM_PROFILES: Dict[str, Dict[str, Any]] = {}
 
 
-@app.middleware("http")
-async def request_timer(request: Request, call_next):
-    t0 = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.1f}"
-    logger.info("%s %s -> %d (%.1fms)", request.method, request.url.path, response.status_code, elapsed_ms)
-    return response
+def _load_presets() -> List[Dict[str, Any]]:
+    """Safely read preset profiles from synthetic_data.py."""
+    candidates = [
+        getattr(synthetic_data, "PRESET_MSMES", None),
+        getattr(synthetic_data, "MSME_PRESETS", None),
+        getattr(synthetic_data, "PROFILES", None),
+        getattr(synthetic_data, "SAMPLES", None),
+    ]
+    for c in candidates:
+        if isinstance(c, dict) and c:
+            return [dict(v) if isinstance(v, dict) else v for v in c.values()]
+        if isinstance(c, list) and c:
+            return [dict(v) if isinstance(v, dict) else v for v in c]
+
+    for fn_name in ("get_presets", "get_all_msmes", "list_profiles", "get_profiles"):
+        fn = getattr(synthetic_data, fn_name, None)
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, dict):
+                    return list(res.values())
+                if isinstance(res, list):
+                    return res
+            except Exception:
+                pass
+
+    found: List[Dict[str, Any]] = []
+    for name in dir(synthetic_data):
+        val = getattr(synthetic_data, name)
+        if isinstance(val, dict) and ("msme_id" in val or "name" in val):
+            found.append(val)
+        elif (
+            isinstance(val, list)
+            and val
+            and isinstance(val[0], dict)
+            and ("msme_id" in val[0] or "name" in val[0])
+        ):
+            found.extend(val)
+    return found
 
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled error on %s: %s", request.url.path, exc)
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": "internal_server_error",
-            "message": "An unexpected error occurred while processing the underwriting request.",
-            "detail": str(exc),
-        },
-    )
+def _all_profiles() -> List[Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for p in _load_presets():
+        mid = str(engines._get(p, "msme_id", "id", default=""))
+        if mid:
+            merged[mid] = p
+    for mid, p in _MEM_CUSTOM_PROFILES.items():
+        merged[mid] = p
+    return list(merged.values())
 
 
-def _resolve_profile(msme_id: str) -> dict[str, Any]:
-    if msme_id in PRESET_INDEX:
-        return PRESET_INDEX[msme_id]
-    custom = get_custom_profile(msme_id)
-    if custom:
-        return custom
-    raise HTTPException(
-        status_code=404,
-        detail=f"MSME profile '{msme_id}' not found. Choose a valid preset ID from /api/portfolio or upload data via /api/upload.",
-    )
+def _find_profile(msme_id: str) -> Optional[Dict[str, Any]]:
+    for p in _all_profiles():
+        if str(engines._get(p, "msme_id", "id", default="")) == str(msme_id):
+            return p
+    return None
 
 
-def _resolve_or_create_consent(consent_id: Optional[str], msme_id: str) -> ConsentRecord:
-    if consent_id:
-        existing = get_consent(consent_id)
-        if existing:
-            return ConsentRecord(**existing)
-        # Accept well-formed client-side simulated consent IDs seamlessly
-        rec = build_consent_record(consent_id, msme_id=msme_id)
-        save_consent(rec.consent_id, msme_id, rec.model_dump(), rec.created_at)
-        return rec
+def _save_consent_safe(record: Dict[str, Any]) -> None:
+    cid = str(record.get("consent_id", ""))
+    msme_id = str(record.get("msme_id", "MSME-1042"))
+    created_at = str(record.get("issued_at") or datetime.now(timezone.utc).isoformat())
+    _MEM_CONSENTS[cid] = record
 
-    # Deterministic default consent ID for MSME-1042 demo alignment
-    if msme_id == "MSME-1042":
-        cid = "CONSENT-AA-8831"
-    else:
-        suffix = abs(hash(msme_id)) % 9000 + 1000
-        cid = f"CONSENT-AA-{suffix}"
-    existing = get_consent(cid)
-    if existing:
-        return ConsentRecord(**existing)
-    rec = build_consent_record(cid, msme_id=msme_id)
-    save_consent(rec.consent_id, msme_id, rec.model_dump(), rec.created_at)
-    return rec
+    try:
+        fn = getattr(storage, "save_consent", None)
+        if not callable(fn):
+            return
+        try:
+            fn(msme_id=msme_id, payload=record, created_at=created_at)
+            return
+        except TypeError:
+            pass
+        for args in (
+            (msme_id, record, created_at),
+            (cid, msme_id, record, created_at),
+            (cid, record, created_at),
+            (cid, record),
+            (record,),
+        ):
+            try:
+                fn(*args)
+                return
+            except TypeError:
+                continue
+    except Exception as exc:
+        logger.warning("Storage save_consent skipped: %s", exc)
 
 
-def _normalize_uploaded_payload(
-    raw_bytes: bytes,
-    filename: str,
-    name_override: Optional[str],
-    sector_override: Optional[str],
-    loan_override: Optional[int],
-) -> dict[str, Any]:
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+def _get_consent_safe(consent_id: str) -> Optional[Dict[str, Any]]:
+    if consent_id in _MEM_CONSENTS:
+        return _MEM_CONSENTS[consent_id]
+    try:
+        fn = getattr(storage, "get_consent", None) or getattr(storage, "fetch_consent", None)
+        if callable(fn):
+            rec = fn(consent_id)
+            if rec:
+                if isinstance(rec, str):
+                    rec = json.loads(rec)
+                return rec
+    except Exception:
+        pass
+    return None
 
-    lower = (filename or "").lower()
-    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+
+def _save_custom_profile_safe(profile: Dict[str, Any]) -> None:
+    mid = str(engines._get(profile, "msme_id", "id", default="MSME-CUSTOM"))
+    _MEM_CUSTOM_PROFILES[mid] = profile
+    try:
+        fn = getattr(storage, "save_profile", None) or getattr(storage, "save_msme", None)
+        if callable(fn):
+            for args in ((profile,), (mid, profile)):
+                try:
+                    fn(*args)
+                    return
+                except TypeError:
+                    continue
+    except Exception:
+        pass
+
+
+def _normalize_uploaded_payload(raw_text: str, filename: str = "") -> Dict[str, Any]:
+    text = (raw_text or "").strip()
     if not text:
-        raise HTTPException(status_code=400, detail="Uploaded file contains no readable text.")
+        raise HTTPException(status_code=400, detail="Empty upload payload.")
 
-    series: list[dict[str, Any]] = []
-    meta: dict[str, Any] = {}
+    lower_name = (filename or "").lower()
+    data: Dict[str, Any] = {}
 
-    if lower.endswith(".json") or text.startswith("{") or text.startswith("["):
+    if lower_name.endswith(".json") or text.startswith("{") or text.startswith("["):
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON syntax: {exc.msg} (line {exc.lineno}).")
-
-        if isinstance(parsed, dict):
-            meta = parsed.get("profile", parsed)
-            raw_series = parsed.get("monthly_series") or parsed.get("records") or parsed.get("data") or []
-            if not isinstance(raw_series, list) or len(raw_series) == 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail="JSON must contain a non-empty 'monthly_series' (or 'records' / 'data') array with monthly revenue, inflow, and outflow.",
-                )
-            rows = raw_series
-        elif isinstance(parsed, list):
-            if len(parsed) == 0:
-                raise HTTPException(status_code=400, detail="JSON array is empty.")
-            rows = parsed
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported JSON structure. Expected an object or array of monthly rows.")
-    elif lower.endswith(".csv") or "," in text.splitlines()[0]:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}")
+        if isinstance(parsed, list):
+            parsed = {"monthly_series": parsed}
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="JSON root must be an object.")
+        data = parsed
+    else:
         reader = csv.DictReader(io.StringIO(text))
-        if not reader.fieldnames:
-            raise HTTPException(status_code=400, detail="CSV is missing a header row.")
         rows = list(reader)
         if not rows:
-            raise HTTPException(status_code=400, detail="CSV contains headers but zero data rows.")
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file format. Please upload a valid .csv or .json file.",
-        )
+            raise HTTPException(status_code=400, detail="CSV has no data rows.")
+        monthly = []
+        for r in rows:
+            monthly.append(
+                {
+                    "month": r.get("month") or r.get("period") or "2025-01",
+                    "revenue": float(r.get("revenue") or r.get("sales") or 0),
+                    "inflow": float(r.get("inflow") or r.get("bank_credits") or r.get("revenue") or 0),
+                    "outflow": float(r.get("outflow") or r.get("bank_debits") or 0),
+                    "gst_filed": str(r.get("gst_filed") or r.get("gst_status") or "true").lower()
+                    in ("true", "1", "yes", "filed", "on_time"),
+                    "bounced_payments": int(float(r.get("bounced_payments") or 0)),
+                    "payment_delay_days": float(r.get("payment_delay_days") or 0),
+                }
+            )
+        data = {"monthly_series": monthly}
 
-    def _num(row: dict[str, Any], keys: list[str], default: float | None = None) -> float:
-        for k in keys:
-            for rk, rv in row.items():
-                if rk and rk.strip().lower() == k.lower() and rv not in (None, ""):
-                    try:
-                        cleaned = str(rv).replace(",", "").replace("₹", "").replace("$", "").strip()
-                        return float(cleaned)
-                    except ValueError:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Invalid numeric value '{rv}' in column '{rk}'.",
-                        )
-        if default is not None:
-            return default
-        raise HTTPException(
-            status_code=400,
-            detail=f"Missing required field (expected one of: {', '.join(keys)}).",
-        )
+    prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+    msme_id = str(prof.get("msme_id") or data.get("msme_id") or data.get("id") or "MSME-CUSTOM-001")
+    name = str(prof.get("name") or data.get("name") or "Custom Uploaded MSME")
+    sector = str(prof.get("sector") or data.get("sector") or "Manufacturing")
+    loan_requested = float(prof.get("loan_requested") or data.get("loan_requested") or 1_500_000)
 
-    for idx, row in enumerate(rows[:24]):
-        if not isinstance(row, dict):
-            raise HTTPException(status_code=400, detail=f"Row {idx + 1} is not a valid object.")
-        month = (
-            row.get("month")
-            or row.get("Month")
-            or row.get("period")
-            or f"2025-{(idx % 12) + 1:02d}"
-        )
-        rev = _num(row, ["revenue", "sales", "monthly_revenue", "turnover"])
-        inflow = _num(row, ["inflow", "bank_inflow", "credits", "cash_inflow"], default=rev * 0.96)
-        outflow = _num(row, ["outflow", "bank_outflow", "debits", "cash_outflow"], default=inflow * 0.84)
-        gst = _num(row, ["gst_declared", "gst", "gstr3b", "gst_sales"], default=rev * 0.98)
-        bounced = int(round(_num(row, ["bounced_count", "bounces", "cheque_returns"], default=0)))
-        if rev < 0 or inflow < 0 or outflow < 0:
-            raise HTTPException(status_code=400, detail=f"Row {idx + 1} contains negative revenue/cashflow values.")
-        series.append(
-            {
-                "month": str(month).strip(),
-                "revenue": rev,
-                "inflow": inflow,
-                "outflow": outflow,
-                "gst_declared": gst,
-                "bounced_count": max(0, bounced),
-            }
-        )
+    monthly = (
+        data.get("monthly_series")
+        or data.get("monthly_data")
+        or data.get("monthly")
+        or data.get("months")
+        or data.get("transactions")
+        or []
+    )
+    if len(monthly) < 2:
+        raise HTTPException(status_code=400, detail="Upload must contain at least 2 monthly records.")
 
-    if len(series) < 2:
-        raise HTTPException(
-            status_code=400,
-            detail="Please provide at least 2 months of data to compute trend, volatility, and forecast intervals.",
-        )
+    total_rev = sum(float(m.get("revenue", 0)) for m in monthly)
+    total_inflow = sum(float(m.get("inflow", 0)) for m in monthly)
+    gst_bank_variance_pct = round(abs(total_rev - total_inflow) / max(total_rev, 1.0) * 100.0, 2)
 
-    avg_rev = sum(r["revenue"] for r in series) / len(series)
-    avg_gst = sum(r["gst_declared"] for r in series) / len(series)
-    avg_inflow = sum(r["inflow"] for r in series) / len(series)
-    gst_var = abs(avg_gst - avg_inflow) / max(avg_inflow, 1.0) * 100.0
-
-    raw_metrics = meta.get("metrics", {}) if isinstance(meta.get("metrics"), dict) else {}
-    msme_id = f"MSME-U{random.randint(1000, 9999)}"
-    name = (name_override or meta.get("name") or f"Uploaded Entity ({filename})").strip()
-    sector = (sector_override or meta.get("sector") or "General Trading").strip()
-    loan_requested = int(loan_override or meta.get("loan_requested") or max(500000, round(avg_rev * 0.75 / 10000) * 10000))
-
-    return {
+    profile = {
         "msme_id": msme_id,
         "name": name,
         "sector": sector,
-        "location": meta.get("location") or "Uploaded Dataset",
-        "years_in_business": int(meta.get("years_in_business") or 4),
-        "employees": int(meta.get("employees") or 25),
-        "gstin_masked": meta.get("gstin_masked") or "SIMUL••••U1Z0",
         "loan_requested": loan_requested,
-        "featured_demo": False,
-        "summary": f"Normalized from uploaded file '{filename}' ({len(series)} monthly periods).",
-        "monthly_series": series,
-        "metrics": {
-            "cash_balance": float(raw_metrics.get("cash_balance", avg_rev * 0.65)),
-            "dio_days": int(raw_metrics.get("dio_days", 26)),
-            "dso_days": int(raw_metrics.get("dso_days", 38)),
-            "dpo_days": int(raw_metrics.get("dpo_days", 24)),
-            "top_customer_share_pct": float(raw_metrics.get("top_customer_share_pct", 34.0)),
-            "top_buyer_delay_days": int(raw_metrics.get("top_buyer_delay_days", 12)),
-            "overdue_ratio_pct": float(raw_metrics.get("overdue_ratio_pct", 10.5)),
-            "aged_60_plus_pct": float(raw_metrics.get("aged_60_plus_pct", 4.2)),
-            "gst_ontime_ratio": float(raw_metrics.get("gst_ontime_ratio", 0.92)),
-            "gst_bank_variance_pct": float(raw_metrics.get("gst_bank_variance_pct", round(gst_var, 1))),
-            "existing_debt_monthly": float(raw_metrics.get("existing_debt_monthly", avg_rev * 0.04)),
-            "inventory_trend_days_delta": int(raw_metrics.get("inventory_trend_days_delta", 3)),
+        "health_state": str(prof.get("health_state") or data.get("health_state") or "Watch"),
+        "monthly_series": monthly,
+        "gst_bank_reconciliation": {
+            "total_reported_revenue": round(total_rev, 2),
+            "total_bank_inflow": round(total_inflow, 2),
+            "variance_pct": gst_bank_variance_pct,
         },
     }
+    for key in (
+        "inventory_days",
+        "receivable_days",
+        "payable_days",
+        "aging_over_60_pct",
+        "top_customer_share",
+        "cash_balance",
+    ):
+        if key in data and data[key] is not None:
+            profile[key] = data[key]
+        elif key in prof and prof[key] is not None:
+            profile[key] = prof[key]
+
+    return profile
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    rm = engines.get_risk_model()
+    logger.info("FT-06 backend initialized | model=%s", rm.model_name)
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "FT-06 MSME Underwriting Sandbox",
+        "model": engines.get_risk_model().model_name,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
-@app.get("/api/portfolio", response_model=list[PortfolioItem])
-def get_portfolio() -> list[PortfolioItem]:
-    items: list[PortfolioItem] = []
-    all_profiles = list(PRESET_MSMES) + list_custom_profiles()
-    for p in all_profiles:
-        consent = build_consent_record("CONSENT-AA-PORT", p["msme_id"])
-        assessed = assess_msme(p, consent)
-        warns = assessed.assessment.early_warnings
-        items.append(
-            PortfolioItem(
-                msme_id=p["msme_id"],
-                name=p["name"],
-                sector=p["sector"],
-                location=p.get("location", "India"),
-                loan_requested=int(p["loan_requested"]),
-                health_state=assessed.health_state,
-                credit_readiness_score=assessed.assessment.credit_readiness_score,
-                risk_grade=assessed.assessment.risk_grade,
-                probability_of_default=assessed.assessment.probability_of_default,
-                net_monthly_cashflow=assessed.assessment.cash_flow.net_monthly_cashflow,
-                cash_runway_months=assessed.assessment.cash_flow.cash_runway_months,
-                early_warning_count=sum(1 for w in warns if w.severity != "LOW"),
-                high_severity_count=sum(1 for w in warns if w.severity == "HIGH"),
-                featured_demo=bool(p.get("featured_demo", False)),
-                summary=p.get("summary", ""),
-            )
-        )
+# FIX: Must return a raw JSON array directly for PortfolioPage and OnboardingPage
+@app.get("/api/portfolio")
+def get_portfolio() -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for p in _all_profiles():
+        try:
+            assessed = engines.assess_msme(p)
+            prof = assessed.get("profile", {}) or {}
+            asmt = assessed.get("assessment", {}) or {}
+            cf = asmt.get("cash_flow", {}) or {}
+            wc = asmt.get("working_capital", {}) or {}
+            health = prof.get("health_state") or asmt.get("health_state") or "Watch"
+            score = asmt.get("credit_readiness_score", 0)
+            grade = asmt.get("risk_grade", "C")
+            pd_val = asmt.get("probability_of_default", 0.0)
+
+            item = {
+                "msme_id": assessed.get("msme_id", ""),
+                "id": assessed.get("msme_id", ""),
+                "name": prof.get("name", ""),
+                "sector": prof.get("sector", ""),
+                "loan_requested": prof.get("loan_requested", 0),
+                "health_state": health,
+                "credit_readiness_score": score,
+                "score": score,
+                "risk_grade": grade,
+                "grade": grade,
+                "probability_of_default": pd_val,
+                "pd": pd_val,
+                "cash_runway_months": cf.get("cash_runway_months", 0),
+                "net_monthly_cashflow": cf.get("net_monthly_cashflow", 0),
+                "working_capital_gap": wc.get("estimated_gap", 0),
+                "estimated_gap": wc.get("estimated_gap", 0),
+                "recommended_limit": wc.get("recommended_limit", 0),
+                "cycle_days": wc.get("cycle_days", 0),
+                "estimated_emi": asmt.get("estimated_emi", 0),
+                "dscr": asmt.get("dscr", 0),
+                "profile": prof,
+                "assessment": asmt,
+                "driver_details": assessed.get("driver_details", []),
+                "score_composition": assessed.get("score_composition", []),
+                "early_warnings": assessed.get("early_warnings", []),
+                "explainability": assessed.get("explainability", {}),
+                "key_ratios": assessed.get("key_ratios", {}),
+                "cash_flow_history": assessed.get("cash_flow_history", []),
+                "revenue_forecast": assessed.get("revenue_forecast", []),
+                "anomalies": assessed.get("anomalies", []),
+            }
+            items.append(item)
+        except Exception as exc:
+            logger.warning("Skipping profile during portfolio build: %s", exc)
+
     return items
 
 
-@app.post("/api/consent", response_model=ConsentRecord)
-def create_consent(req: ConsentRequest) -> ConsentRecord:
-    if req.msme_id == "MSME-1042":
-        cid = "CONSENT-AA-8831"
-    else:
-        cid = f"CONSENT-AA-{random.randint(1000, 9999)}"
-    rec = build_consent_record(
-        consent_id=cid,
-        msme_id=req.msme_id,
-        purpose=req.purpose,
-        expiry_hours=req.expiry_hours,
-        scopes=req.scopes,
+@app.post("/api/consent")
+async def create_consent(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    msme_id = str(body.get("msme_id") or "MSME-1042")
+    purpose = str(body.get("purpose") or "Credit Assessment")
+    scopes = body.get("scopes") or None
+    expiry_hours = int(body.get("expiry_hours") or 24)
+
+    record = engines.build_consent_record(
+        msme_id=msme_id,
+        purpose=purpose,
+        scopes=scopes,
+        expiry_hours=expiry_hours,
     )
-    save_consent(rec.consent_id, req.msme_id, rec.model_dump(), rec.created_at)
+    _save_consent_safe(record)
+    return record
+
+
+@app.get("/api/consent/{consent_id}")
+def fetch_consent(consent_id: str) -> Dict[str, Any]:
+    rec = _get_consent_safe(consent_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Consent record not found.")
     return rec
 
 
-@app.get("/api/consent/{consent_id}", response_model=ConsentRecord)
-def fetch_consent(consent_id: str) -> ConsentRecord:
-    found = get_consent(consent_id)
-    if not found:
-        raise HTTPException(status_code=404, detail=f"Consent '{consent_id}' not found.")
-    return ConsentRecord(**found)
-
-
 @app.post("/api/upload")
-async def upload_data(
-    file: Optional[UploadFile] = File(default=None),
-    msme_id: Optional[str] = Form(default=None),
-    name: Optional[str] = Form(default=None),
-    sector: Optional[str] = Form(default=None),
-    loan_requested: Optional[int] = Form(default=None),
-) -> dict[str, Any]:
-    if file is not None:
-        raw = await file.read()
-        profile = _normalize_uploaded_payload(
-            raw_bytes=raw,
-            filename=file.filename or "upload.csv",
-            name_override=name,
-            sector_override=sector,
-            loan_override=loan_requested,
+async def upload_data(file: UploadFile = File(...)) -> Dict[str, Any]:
+    content = await file.read()
+    try:
+        text = content.decode("utf-8-sig")
+    except Exception:
+        raise HTTPException(status_code=400, detail="File must be UTF-8 text/CSV/JSON.")
+
+    profile = _normalize_uploaded_payload(text, filename=file.filename or "")
+    _save_custom_profile_safe(profile)
+    assessment = engines.assess_msme(profile)
+
+    consent = engines.build_consent_record(msme_id=profile["msme_id"])
+    _save_consent_safe(consent)
+    assessment["consent"] = consent
+    assessment["consent_id"] = consent["consent_id"]
+
+    return {
+        "status": "uploaded",
+        "filename": file.filename,
+        "msme_id": profile["msme_id"],
+        "reconciliation": profile.get("gst_bank_reconciliation"),
+        "assessment": assessment,
+    }
+
+
+@app.post("/api/assess")
+async def run_assessment(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    if isinstance(body, dict) and ("monthly_series" in body or "monthly_data" in body or "monthly" in body):
+        profile = body.get("profile") if isinstance(body.get("profile"), dict) else body
+        consent = engines.build_consent_record(
+            msme_id=str(profile.get("msme_id") or "MSME-CUSTOM")
         )
-        now = datetime.now(timezone.utc).isoformat()
-        save_custom_profile(profile["msme_id"], profile["name"], profile["sector"], profile, now)
-        consent = build_consent_record(
-            consent_id=f"CONSENT-AA-{random.randint(1000, 9999)}",
-            msme_id=profile["msme_id"],
-        )
-        save_consent(consent.consent_id, profile["msme_id"], consent.model_dump(), consent.created_at)
-        return {
-            "status": "validated",
-            "source": "upload",
-            "msme_id": profile["msme_id"],
-            "name": profile["name"],
-            "sector": profile["sector"],
-            "months_ingested": len(profile["monthly_series"]),
-            "consent": consent.model_dump(),
-            "warnings": [],
-        }
+        _save_consent_safe(consent)
+        return engines.assess_msme(profile, consent=consent)
 
-    if msme_id:
-        profile = _resolve_profile(msme_id)
-        consent = _resolve_or_create_consent(None, msme_id)
-        return {
-            "status": "validated",
-            "source": "preset",
-            "msme_id": profile["msme_id"],
-            "name": profile["name"],
-            "sector": profile["sector"],
-            "months_ingested": len(profile["monthly_series"]),
-            "consent": consent.model_dump(),
-            "warnings": [],
-        }
+    msme_id = str(body.get("msme_id") or "MSME-1042")
+    profile = _find_profile(msme_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"MSME {msme_id} not found.")
 
-    raise HTTPException(
-        status_code=400,
-        detail="Provide either a CSV/JSON file upload or a preset 'msme_id'.",
-    )
+    consent = None
+    consent_id = body.get("consent_id")
+    if consent_id:
+        consent = _get_consent_safe(str(consent_id))
+    if not consent:
+        consent = engines.build_consent_record(msme_id=msme_id)
+        _save_consent_safe(consent)
+
+    return engines.assess_msme(profile, consent=consent)
 
 
-@app.post("/api/assess", response_model=AssessResponse)
-def run_assessment(req: AssessRequest) -> AssessResponse:
-    profile = _resolve_profile(req.msme_id)
-    consent = _resolve_or_create_consent(req.consent_id, req.msme_id)
-    return assess_msme(profile, consent)
+@app.post("/api/simulate")
+async def run_simulation(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
 
+    msme_id = str(body.get("msme_id") or "MSME-1042")
+    profile = _find_profile(msme_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"MSME {msme_id} not found.")
 
-@app.post("/api/simulate", response_model=SimulateResponse)
-def run_simulation(req: SimulateRequest) -> SimulateResponse:
-    profile = _resolve_profile(req.msme_id)
-    return simulate_scenario(profile, req)
+    return engines.simulate_scenario(profile, body)
 
 
 @app.get("/api/model-card")
-def model_card() -> dict[str, Any]:
-    return {
-        "model_name": "FT-06 MSME Credit Readiness & PD Sandbox",
-        "version": "0.1.0-mvp",
-        "engine": RISK_MODEL.model_name,
-        "explainability_method": RISK_MODEL.explain_method,
-        "disclaimer": (
-            "Synthetic test data used; production requires calibrated vintage NPA data "
-            "and live GST/AA APIs."
-        ),
-        "intended_use": (
-            "Prototype underwriting workbench demonstrating consent-first MSME cash-flow "
-            "analysis, explainable default-risk scoring, and stress-testing simulations."
-        ),
-        "not_intended_for": (
-            "Automated real-world credit approval, rejection, pricing, or regulatory reporting."
-        ),
-        "features": [
-            {"name": key, "label": FEATURE_LABELS[key], "direction": "Risk driver" if key in {"dso_days", "overdue_ratio_pct", "inflow_cv", "gst_bank_variance_pct", "top_customer_share_pct", "bounced_count_6m"} else "Protective factor"}
-            for key in FEATURE_ORDER
-        ],
-        "score_weights": [
-            {"pillar": "Default Risk (PD Model)", "weight_pct": 40, "description": "Inverse probability of default mapped from the calibrated classifier."},
-            {"pillar": "Cash-Flow Stability", "weight_pct": 25, "description": "Net operating margin, monthly inflow CV, cash runway, and negative OCF streak."},
-            {"pillar": "Working Capital Adequacy", "weight_pct": 20, "description": "Cash Conversion Cycle (DIO + DSO − DPO) and overdue invoice share."},
-            {"pillar": "GST & Banking Compliance", "weight_pct": 15, "description": "GSTR-3B filing timeliness, GST-vs-bank variance, and bounced payments."},
-        ],
-        "grade_bands": [
-            {"grade": "A", "score_range": "85–100", "band": "Prime"},
-            {"grade": "A-", "score_range": "80–84", "band": "Strong"},
-            {"grade": "B+", "score_range": "70–79", "band": "Acceptable"},
-            {"grade": "B", "score_range": "60–69", "band": "Watchlist"},
-            {"grade": "C+", "score_range": "50–59", "band": "Elevated Risk"},
-            {"grade": "C", "score_range": "40–49", "band": "Stressed"},
-            {"grade": "D", "score_range": "< 40", "band": "High Risk"},
-        ],
-        "proxy_label_assumptions": [
-            "Training corpus consists of 600 deterministically generated synthetic MSME records (seed=42).",
-            "Binary default labels are drawn from a logistic proxy combining receivable aging, inflow volatility, GST discipline, bounces, concentration, runway, and margin.",
-            "No bureau CIBIL/Experian history or 12-month realized NPA outcomes are included.",
-        ],
-        "calibration_limitations": [
-            "Predicted PD values are ordinal demo estimates and are not Platt/isotonic calibrated against bank vintage NPA cohorts.",
-            "Revenue forecasts use damped linear trend + synthetic quarterly seasonality over 6 monthly points rather than multi-year Prophet/SARIMA histories.",
-            "Sector-specific working capital norms (e.g., IT Services vs Manufacturing vs Kirana) share a unified scoring baseline in v0.1.",
-        ],
-        "production_roadmap": [
-            {"phase": "Phase 1 — Live Data Rails", "items": ["RBI Account Aggregator (AA) FIP integration", "GSTN GSTR-1 / 3B & e-invoice verification APIs", "Encrypted consent ledger with webhook revocation"]},
-            {"phase": "Phase 2 — Calibrated Risk Models", "items": ["Train XGBoost/LightGBM on 24M+ vintage NPA cohorts", "Out-of-time validation (KS, Gini, PSI drift monitoring)", "Sector-specific scorecards & bureau fusion"]},
-            {"phase": "Phase 3 — Governance & Controls", "items": ["RBAC, SSO & maker-checker underwriting workflow", "Immutable decision & adverse-action audit logs", "Fairness & disparate-impact monitoring"]},
-        ],
-    }
+def model_card() -> Dict[str, Any]:
+    return engines.get_model_card()

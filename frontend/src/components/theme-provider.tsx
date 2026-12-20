@@ -1,52 +1,107 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import * as React from "react";
 
-type Theme = "dark" | "light";
+export type Theme = "dark" | "light";
 
 interface ThemeContextValue {
   theme: Theme;
-  toggleTheme: () => void;
   setTheme: (theme: Theme) => void;
+  toggleTheme: () => void;
+  mounted: boolean;
 }
 
-const ThemeContext = createContext<ThemeContextValue>({
-  theme: "dark",
-  toggleTheme: () => {},
-  setTheme: () => {},
-});
+const ThemeContext = React.createContext<ThemeContextValue | undefined>(
+  undefined
+);
+
+const STORAGE_KEYS = ["ft06-theme", "theme"];
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>("dark");
+  // Always start with "dark" on both SSR and initial client render to guarantee
+  // zero hydration mismatch. Sync saved theme only inside useEffect.
+  const [theme, setThemeState] = React.useState<Theme>("dark");
+  const [mounted, setMounted] = React.useState(false);
 
-  useEffect(() => {
-    const attr = document.documentElement.getAttribute("data-theme");
-    if (attr === "light" || attr === "dark") {
-      setThemeState(attr);
+  React.useEffect(() => {
+    let nextTheme: Theme = "dark";
+    try {
+      for (const key of STORAGE_KEYS) {
+        const saved = window.localStorage.getItem(key);
+        if (saved === "light" || saved === "dark") {
+          nextTheme = saved;
+          break;
+        }
+      }
+      if (nextTheme === "dark") {
+        const domTheme = document.documentElement.getAttribute("data-theme");
+        if (domTheme === "light" || domTheme === "dark") {
+          nextTheme = domTheme;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setThemeState(nextTheme);
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }
+    setMounted(true);
+  }, []);
+
+  const setTheme = React.useCallback((next: Theme) => {
+    setThemeState(next);
+    try {
+      for (const key of STORAGE_KEYS) {
+        window.localStorage.setItem(key, next);
+      }
+    } catch {
+      // ignore
+    }
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", next);
     }
   }, []);
 
-  const setTheme = (next: Theme) => {
-    setThemeState(next);
-    document.documentElement.setAttribute("data-theme", next);
-    try {
-      localStorage.setItem("ft06-theme", next);
-    } catch {
-      // ignore storage failure
-    }
-  };
+  const toggleTheme = React.useCallback(() => {
+    setThemeState((prev) => {
+      const next: Theme = prev === "dark" ? "light" : "dark";
+      try {
+        for (const key of STORAGE_KEYS) {
+          window.localStorage.setItem(key, next);
+        }
+      } catch {
+        // ignore
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.setAttribute("data-theme", next);
+      }
+      return next;
+    });
+  }, []);
 
-  const toggleTheme = () => {
-    setTheme(theme === "dark" ? "light" : "dark");
-  };
+  const value = React.useMemo(
+    () => ({ theme, setTheme, toggleTheme, mounted }),
+    [theme, setTheme, toggleTheme, mounted]
+  );
 
   return (
-    <ThemeContext.Provider value={{ theme, toggleTheme, setTheme }}>
-      {children}
-    </ThemeContext.Provider>
+    <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
   );
 }
 
-export function useTheme() {
-  return useContext(ThemeContext);
+export function useTheme(): ThemeContextValue {
+  const ctx = React.useContext(ThemeContext);
+  if (!ctx) {
+    return {
+      theme: "dark",
+      setTheme: () => { },
+      toggleTheme: () => { },
+      mounted: false,
+    };
+  }
+  return ctx;
 }
+
+export default ThemeProvider;
